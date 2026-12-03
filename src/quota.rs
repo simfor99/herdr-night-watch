@@ -104,17 +104,63 @@ pub enum PoolTone {
 struct PoolMember {
     remaining_pct: f32,
     burn_pct_per_day: f32,
+    /// Vergangene Zyklustage (mit 1,0-Tag-Boden) aus dem echten 7-Tage-Wochenfenster; `None` in synthetischen Tests.
+    cycle_elapsed_days: Option<f32>,
     reset_epoch: Option<i64>,
     label: Option<String>,
     is_active: bool,
     is_estimate: bool,
 }
 
-/// Notreserve in Prozentpunkten, die erst auf dem letzten Konto der Kette angefasst wird.
-const POOL_EMERGENCY_RESERVE_PCT: f32 = 15.0;
+/// Auto-Switch-Schwelle je Konto (`DRAIN_ZERO_THRESHOLD_PCT = 2 %` in `llm_account.py`), ab der alle Slots als erschöpft gelten.
+const POOL_DRAIN_RESERVE_PER_SLOT_PCT: f32 = 2.0;
+
+fn serial_pool_cycle_burn(members: &[PoolMember]) -> f32 {
+    let counts_in_cycle = |m: &PoolMember| {
+        m.remaining_pct < 100.0
+            && (m.burn_pct_per_day > 1e-6 || m.remaining_pct <= POOL_DRAIN_RESERVE_PER_SLOT_PCT)
+    };
+    let has_cycle_elapsed = members
+        .iter()
+        .any(|m| counts_in_cycle(m) && m.cycle_elapsed_days.is_some());
+    if has_cycle_elapsed {
+        let mut total_consumed = 0.0_f32;
+        let mut max_elapsed = 0.0_f32;
+        for m in members {
+            if counts_in_cycle(m) {
+                total_consumed += (100.0 - m.remaining_pct).max(0.0);
+                if let Some(el) = m.cycle_elapsed_days {
+                    max_elapsed = max_elapsed.max(el);
+                }
+            }
+        }
+        if max_elapsed > 1e-6 {
+            return total_consumed / max_elapsed;
+        }
+        return 0.0;
+    }
+    members.iter().map(|m| m.burn_pct_per_day.max(0.0)).sum()
+}
 
 /// Kombinierte Staffelstab-Reichweite gesunder gepoolter Konten. Ein Konto allein ergibt keinen Pool.
-fn pool_reach_from_members(members: &[PoolMember], now_epoch: i64, fallback_refill: Option<i64>) -> Option<PoolReach> {
+#[cfg(test)]
+fn pool_reach_from_members(
+    members: &[PoolMember],
+    now_epoch: i64,
+    fallback_refill: Option<i64>,
+) -> Option<PoolReach> {
+    pool_reach_with_rolling_24h(members, now_epoch, fallback_refill, None)
+}
+
+/// Staffelstab-Reichweite mit optionalem 24h-Gleitfenster `(consumed_pct_in_window, span_seconds)`.
+/// Solange `span_seconds < 86_400`, gleitet die effektive Rate stetig von der seriellen Zyklusrate
+/// (`consumed_in_window + (1 - span_days) * serial_cycle_burn`) in die reine 24h-Rate über.
+fn pool_reach_with_rolling_24h(
+    members: &[PoolMember],
+    now_epoch: i64,
+    fallback_refill: Option<i64>,
+    rolling_24h: Option<(f32, i64)>,
+) -> Option<PoolReach> {
     if members.len() < 2 {
         return None;
     }
@@ -123,9 +169,28 @@ fn pool_reach_from_members(members: &[PoolMember], now_epoch: i64, fallback_refi
     let combined_pct = (total_remaining / member_count as f32)
         .round()
         .clamp(0.0, 100.0) as u8;
-    let usable_pool_pct = (total_remaining - POOL_EMERGENCY_RESERVE_PCT).max(0.0);
-    let burn: f32 = members.iter().map(|m| m.burn_pct_per_day.max(0.0)).sum();
-    let runway_days = if burn > 1e-6 { usable_pool_pct / burn } else { f32::INFINITY };
+    let reserve_pct = (member_count as f32) * POOL_DRAIN_RESERVE_PER_SLOT_PCT;
+    let usable_pool_pct = (total_remaining - reserve_pct).max(0.0);
+    let serial_burn = serial_pool_cycle_burn(members);
+    let (burn, full_24h_window) = match rolling_24h {
+        Some((consumed_24h, span_s))
+            if span_s > 0 && consumed_24h.is_finite() && consumed_24h >= 0.0 =>
+        {
+            let span_days = (span_s as f32 / 86_400.0).clamp(0.0, 1.0);
+            (
+                consumed_24h + (1.0 - span_days) * serial_burn,
+                span_s >= 86_400,
+            )
+        }
+        _ => (serial_burn, false),
+    };
+    let runway_days = if usable_pool_pct <= 1e-6 {
+        0.0
+    } else if burn > 1e-6 {
+        usable_pool_pct / burn
+    } else {
+        f32::INFINITY
+    };
     let refill_epoch = members
         .iter()
         .filter_map(|m| m.reset_epoch)
@@ -133,17 +198,21 @@ fn pool_reach_from_members(members: &[PoolMember], now_epoch: i64, fallback_refi
         .min()
         .or_else(|| fallback_refill.filter(|epoch| *epoch > now_epoch))?;
     let days_to_refill = (refill_epoch - now_epoch) as f32 / 86_400.0;
-    let active_label = members.iter().find(|m| m.is_active).and_then(|m| m.label.clone());
-    // Tag-1-Schätzung gilt auch, wenn mangels Verbrauchsdaten (frisches Fenster) gar keine Burnrate vorliegt.
-    let is_estimate = members
+    let active_label = members
         .iter()
-        .any(|m| (m.burn_pct_per_day > 1e-6 || burn <= 1e-6) && m.is_estimate);
+        .find(|m| m.is_active)
+        .and_then(|m| m.label.clone());
+    // Tag-1-Schätzung entfällt, sobald ein volles 24h-Gleitfenster des Pools vorliegt.
+    let is_estimate = !full_24h_window
+        && members
+            .iter()
+            .any(|m| (m.burn_pct_per_day > 1e-6 || burn <= 1e-6) && m.is_estimate);
     Some(PoolReach {
         runway_days,
         days_to_refill,
         refill_epoch,
         computed_at_epoch: now_epoch,
-        // Am Tag 1 (< 24 h) keine vorschnelle grüne „Pool deckt sicher“-Freigabe, sondern Estimate.
+        // Am Tag 1 (< 24 h ohne volles 24h-Gleitfenster) keine vorschnelle grüne „Pool deckt sicher“-Freigabe.
         covered: runway_days >= days_to_refill && !is_estimate,
         active_label,
         member_count,
@@ -188,7 +257,9 @@ impl PoolReach {
     /// Standby-Karte, oben rechts: `Pool reicht ~X.Xd (DD.MM)`.
     pub fn runway_text(&self, language: Language) -> String {
         let Some(days) = self.finite_runway() else {
-            return language.text("Pool reicht >30 Tage", "Pool lasts >30 days").to_string();
+            return language
+                .text("Pool reicht >30 Tage", "Pool lasts >30 days")
+                .to_string();
         };
         let exhaustion_epoch = self.computed_at_epoch + (days * 86_400.0) as i64;
         let (month, day, _hour, _minute) = utc_epoch_to_local_month_day_hm(exhaustion_epoch);
@@ -230,7 +301,10 @@ impl PoolReach {
             ("+>30d Puffer".to_string(), "+>30d buffer".to_string())
         } else if buffer >= 0.0 {
             if buffer >= 2.0 {
-                (format!("+{buffer:.1}d Puffer"), format!("+{buffer:.1}d buffer"))
+                (
+                    format!("+{buffer:.1}d Puffer"),
+                    format!("+{buffer:.1}d buffer"),
+                )
             } else {
                 let h = (buffer * 24.0).round() as u32;
                 (format!("+{h}h Puffer"), format!("+{h}h buffer"))
@@ -362,7 +436,9 @@ impl ProviderQuota {
     pub fn status_text(&self) -> &'static str {
         if self.is_throttled {
             "Drossel aktiv"
-        } else if self.week_percent.unwrap_or(100) < 20 || self.five_hour_percent.unwrap_or(100) < 20 {
+        } else if self.week_percent.unwrap_or(100) < 20
+            || self.five_hour_percent.unwrap_or(100) < 20
+        {
             "Knapp"
         } else {
             "Aktiv"
@@ -373,11 +449,7 @@ impl ProviderQuota {
         if self.month_cycle || self.id == ProviderId::Glm {
             "Mo"
         } else if let Some(reset) = &self.week_reset {
-            if reset.starts_with("01.") {
-                "Mo"
-            } else {
-                "Wk"
-            }
+            if reset.starts_with("01.") { "Mo" } else { "Wk" }
         } else {
             "Wk"
         }
@@ -404,7 +476,9 @@ impl ProviderQuota {
     pub fn week_is_throttled(&self) -> bool {
         if self.id == ProviderId::Codex {
             return self.week_confirmed_exhausted
-                && self.week_reset_epoch.is_none_or(|r| current_utc_epoch() < r);
+                && self
+                    .week_reset_epoch
+                    .is_none_or(|r| current_utc_epoch() < r);
         }
         self.is_throttled
     }
@@ -413,14 +487,20 @@ impl ProviderQuota {
     pub fn five_hour_is_throttled(&self) -> bool {
         if self.id == ProviderId::Codex {
             let five_h_active = self.five_hour_confirmed_exhausted
-                && self.five_hour_reset_epoch.is_none_or(|r| current_utc_epoch() < r);
+                && self
+                    .five_hour_reset_epoch
+                    .is_none_or(|r| current_utc_epoch() < r);
             return five_h_active || self.week_is_throttled();
         }
         self.is_throttled
     }
 
     fn five_hour_window_at(&self, now_epoch: i64) -> (Option<u8>, Option<&str>) {
-        if self.id == ProviderId::Codex && self.five_hour_reset_epoch.is_some_and(|reset| now_epoch >= reset) {
+        if self.id == ProviderId::Codex
+            && self
+                .five_hour_reset_epoch
+                .is_some_and(|reset| now_epoch >= reset)
+        {
             return (None, None);
         }
         (self.five_hour_percent, self.five_hour_reset.as_deref())
@@ -451,8 +531,15 @@ impl ProviderQuota {
             None,
         );
         match &self.pool_reach {
-            Some(reach) => apply_pool_reach_cap(&mut fc, reach, current_utc_epoch(), self.is_throttled),
-            None => apply_pool_refill_cap(&mut fc, self.pool_next_refill_epoch, current_utc_epoch(), self.is_throttled),
+            Some(reach) => {
+                apply_pool_reach_cap(&mut fc, reach, current_utc_epoch(), self.is_throttled)
+            }
+            None => apply_pool_refill_cap(
+                &mut fc,
+                self.pool_next_refill_epoch,
+                current_utc_epoch(),
+                self.is_throttled,
+            ),
         }
         fc
     }
@@ -626,19 +713,31 @@ impl PacingForecast {
                         let mins = delta % 60;
                         if mins == 0 {
                             match language {
-                                Language::German => format!("+{}h Reserve ({:02}:{:02})", hours, h, m),
-                                Language::English => format!("+{}h reserve ({:02}:{:02})", hours, h, m),
+                                Language::German => {
+                                    format!("+{}h Reserve ({:02}:{:02})", hours, h, m)
+                                }
+                                Language::English => {
+                                    format!("+{}h reserve ({:02}:{:02})", hours, h, m)
+                                }
                             }
                         } else {
                             match language {
-                                Language::German => format!("+{}h {}m Reserve ({:02}:{:02})", hours, mins, h, m),
-                                Language::English => format!("+{}h {}m reserve ({:02}:{:02})", hours, mins, h, m),
+                                Language::German => {
+                                    format!("+{}h {}m Reserve ({:02}:{:02})", hours, mins, h, m)
+                                }
+                                Language::English => {
+                                    format!("+{}h {}m reserve ({:02}:{:02})", hours, mins, h, m)
+                                }
                             }
                         }
                     } else if delta > 0 {
                         match language {
-                            Language::German => format!("+{} Min. Reserve ({:02}:{:02})", delta, h, m),
-                            Language::English => format!("+{} min reserve ({:02}:{:02})", delta, h, m),
+                            Language::German => {
+                                format!("+{} Min. Reserve ({:02}:{:02})", delta, h, m)
+                            }
+                            Language::English => {
+                                format!("+{} min reserve ({:02}:{:02})", delta, h, m)
+                            }
                         }
                     } else {
                         format!("±0 Min. ({:02}:{:02})", h, m)
@@ -664,7 +763,10 @@ impl PacingForecast {
 
     pub fn localized_lower_line(&self, language: Language) -> String {
         if self.health == PacingHealth::Throttled {
-            let reset = self.reset_str.as_deref().unwrap_or(language.text("bald", "soon"));
+            let reset = self
+                .reset_str
+                .as_deref()
+                .unwrap_or(language.text("bald", "soon"));
             return format!("Reset {reset}");
         }
 
@@ -736,8 +838,13 @@ impl PacingForecast {
                 Language::German => format!("+Reserve ({})", date_str),
                 Language::English => format!("+Reserve ({})", date_str),
             }
-        } else if self.delta_days.is_none() && self.reset_str.is_none() && self.runway_days.is_none() {
-            language.text("Telemetrie ausstehend", "Telemetry pending").to_string()
+        } else if self.delta_days.is_none()
+            && self.reset_str.is_none()
+            && self.runway_days.is_none()
+        {
+            language
+                .text("Telemetrie ausstehend", "Telemetry pending")
+                .to_string()
         } else {
             match language {
                 Language::German => "+>30 Tage Reserve".to_string(),
@@ -769,12 +876,21 @@ impl PacingForecast {
                     let h = mins / 60;
                     let m = mins % 60;
                     if m == 0 {
-                        format!("{}: ~{h}h{time_suffix}", language.text("Leer in", "Empty in"))
+                        format!(
+                            "{}: ~{h}h{time_suffix}",
+                            language.text("Leer in", "Empty in")
+                        )
                     } else {
-                        format!("{}: ~{h}h {m}m{time_suffix}", language.text("Leer in", "Empty in"))
+                        format!(
+                            "{}: ~{h}h {m}m{time_suffix}",
+                            language.text("Leer in", "Empty in")
+                        )
                     }
                 } else {
-                    format!("{}: ~{mins}m{time_suffix}", language.text("Leer in", "Empty in"))
+                    format!(
+                        "{}: ~{mins}m{time_suffix}",
+                        language.text("Leer in", "Empty in")
+                    )
                 }
             } else if let Some(mins) = fh.runway_minutes {
                 let time_suffix = if let Some((h, m)) = fh.exhaustion_time {
@@ -786,9 +902,15 @@ impl PacingForecast {
                     language.text("Reicht >24h", "Lasts >24h").to_string()
                 } else if mins >= 60 {
                     let h = (mins as f32 / 60.0).round() as u32;
-                    format!("{} ~{h}h{time_suffix}", language.text("Reicht noch", "Lasts"))
+                    format!(
+                        "{} ~{h}h{time_suffix}",
+                        language.text("Reicht noch", "Lasts")
+                    )
                 } else {
-                    format!("{} ~{mins}m{time_suffix}", language.text("Reicht noch", "Lasts"))
+                    format!(
+                        "{} ~{mins}m{time_suffix}",
+                        language.text("Reicht noch", "Lasts")
+                    )
                 }
             } else {
                 language.text("Reicht >24h", "Lasts >24h").to_string()
@@ -873,7 +995,9 @@ impl PacingForecast {
             };
             if self.week_is_estimate {
                 if days > 30.0 {
-                    language.text("Reicht ~>30 Tage", "Lasts ~>30 days").to_string()
+                    language
+                        .text("Reicht ~>30 Tage", "Lasts ~>30 days")
+                        .to_string()
                 } else if days >= 1.0 {
                     match language {
                         Language::German => format!("Reicht ~{:.1} Tage{date_suffix}", days),
@@ -887,7 +1011,9 @@ impl PacingForecast {
                     }
                 }
             } else if days >= 30.0 {
-                language.text("Reicht >30 Tage", "Lasts >30 days").to_string()
+                language
+                    .text("Reicht >30 Tage", "Lasts >30 days")
+                    .to_string()
             } else if days >= 1.0 {
                 match language {
                     Language::German => format!("Reicht noch {:.1} Tage{date_suffix}", days),
@@ -909,7 +1035,10 @@ impl PacingForecast {
         let base = self.week_pace_base_text(language);
         if self.pool_covered && !base.is_empty() {
             // Die historische Burnrate bleibt im Text stehen; die Pool-Abdeckung wird ergänzt.
-            format!("{base} · {}", language.text("Pool deckt bis Refill", "pool covers until refill"))
+            format!(
+                "{base} · {}",
+                language.text("Pool deckt bis Refill", "pool covers until refill")
+            )
         } else {
             base
         }
@@ -938,7 +1067,9 @@ impl PacingForecast {
         }
         if let Some(ratio) = self.pace_ratio {
             let qualifier = if let Some(runway) = self.runway_days {
-                let diff = self.projected_week_reserve.unwrap_or(runway - self.remaining_days);
+                let diff = self
+                    .projected_week_reserve
+                    .unwrap_or(runway - self.remaining_days);
                 let is_proven_deficit = self.week_state == WeekForecastState::ProvenDeficit
                     || (self.week_state == WeekForecastState::Active && diff < -1e-6);
                 if diff < -0.04 || is_proven_deficit {
@@ -960,7 +1091,9 @@ impl PacingForecast {
                     }
                 } else if diff > 0.04 {
                     if diff > 30.0 {
-                        language.text("+>30 Tage Reserve", "+>30 days reserve").to_string()
+                        language
+                            .text("+>30 Tage Reserve", "+>30 days reserve")
+                            .to_string()
                     } else if diff >= 1.5 {
                         let d = (diff.round() as i32).min(30);
                         format!("+{}d {}", d, language.text("Reserve", "reserve"))
@@ -982,7 +1115,9 @@ impl PacingForecast {
                     let d = (-delta).max(1);
                     format!("-{}d {}", d, language.text("Defizit", "deficit"))
                 } else if delta > 30 {
-                    language.text("+>30 Tage Reserve", "+>30 days reserve").to_string()
+                    language
+                        .text("+>30 Tage Reserve", "+>30 days reserve")
+                        .to_string()
                 } else if delta > 0 {
                     format!("+{}d {}", delta, language.text("Reserve", "reserve"))
                 } else {
@@ -1289,7 +1424,10 @@ pub fn parse_remaining_days(reset_str: Option<&str>, today: (i32, u32, u32)) -> 
     // Format 1: "25.09." or "25.09" or "25.09. 12:53"
     if raw.contains('.') {
         let date_part = raw.split_whitespace().next().unwrap_or(raw);
-        let parts: Vec<&str> = date_part.split('.').filter(|s| !s.trim().is_empty()).collect();
+        let parts: Vec<&str> = date_part
+            .split('.')
+            .filter(|s| !s.trim().is_empty())
+            .collect();
         if parts.len() >= 2 {
             let day: u32 = parts[0].trim().parse().ok()?;
             let month: u32 = parts[1].trim().parse().ok()?;
@@ -1327,10 +1465,10 @@ fn remaining_days_at(
 ) -> Option<f32> {
     let (target, time) = parse_target_datetime(reset_str?, today)?;
     if let Some((hour, minute)) = time {
-        let days = ymd_to_days(target.0, target.1, target.2)
-            - ymd_to_days(today.0, today.1, today.2);
-        let minutes = days * 1440 + hour as i64 * 60 + minute as i64
-            - now.0 as i64 * 60 - now.1 as i64;
+        let days =
+            ymd_to_days(target.0, target.1, target.2) - ymd_to_days(today.0, today.1, today.2);
+        let minutes =
+            days * 1440 + hour as i64 * 60 + minute as i64 - now.0 as i64 * 60 - now.1 as i64;
         Some((minutes as f32 / 1440.0).max(0.0))
     } else {
         // Date-only providers do not supply enough precision for an hourly pace.
@@ -1338,7 +1476,10 @@ fn remaining_days_at(
     }
 }
 
-pub fn parse_target_datetime(raw: &str, today: (i32, u32, u32)) -> Option<((i32, u32, u32), Option<(u32, u32)>)> {
+pub fn parse_target_datetime(
+    raw: &str,
+    today: (i32, u32, u32),
+) -> Option<((i32, u32, u32), Option<(u32, u32)>)> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
@@ -1361,7 +1502,10 @@ pub fn parse_target_datetime(raw: &str, today: (i32, u32, u32)) -> Option<((i32,
     if raw.contains('.') {
         let tokens: Vec<&str> = raw.split_whitespace().collect();
         let date_token = tokens.iter().find(|t| t.contains('.'))?;
-        let date_parts: Vec<&str> = date_token.split('.').filter(|s| !s.trim().is_empty()).collect();
+        let date_parts: Vec<&str> = date_token
+            .split('.')
+            .filter(|s| !s.trim().is_empty())
+            .collect();
         if date_parts.len() >= 2 {
             let d: u32 = date_parts[0].trim().parse().ok()?;
             let m: u32 = date_parts[1].trim().parse().ok()?;
@@ -1373,10 +1517,15 @@ pub fn parse_target_datetime(raw: &str, today: (i32, u32, u32)) -> Option<((i32,
             let mut time_opt = None;
             for token in &tokens {
                 if token.contains(':') {
-                    let cleaned: String = token.chars().filter(|c| c.is_ascii_digit() || *c == ':').collect();
+                    let cleaned: String = token
+                        .chars()
+                        .filter(|c| c.is_ascii_digit() || *c == ':')
+                        .collect();
                     let hm_parts: Vec<&str> = cleaned.split(':').collect();
                     if hm_parts.len() >= 2 {
-                        if let (Ok(h), Ok(min)) = (hm_parts[0].parse::<u32>(), hm_parts[1].parse::<u32>()) {
+                        if let (Ok(h), Ok(min)) =
+                            (hm_parts[0].parse::<u32>(), hm_parts[1].parse::<u32>())
+                        {
                             time_opt = Some((h, min));
                             break;
                         }
@@ -1488,9 +1637,7 @@ pub fn format_reset_time_phrase(
             format!("~{days}d {hours}h")
         };
         let (th, tm) = time_opt.expect("exact reset time was checked above");
-        return format!(
-            "in {duration} ({target_d:02}.{target_m:02}. {th:02}:{tm:02})"
-        );
+        return format!("in {duration} ({target_d:02}.{target_m:02}. {th:02}:{tm:02})");
     }
 
     if target_days == now_days {
@@ -1747,7 +1894,8 @@ pub fn pacing_forecast_with_cycle_days(
     let today = custom_today.unwrap_or_else(current_forecast_today);
     let now_hm = custom_time.unwrap_or_else(current_hm);
 
-    let five_hour_forecast = calculate_five_hour_forecast(five_hour_percent, five_hour_reset, now_hm);
+    let five_hour_forecast =
+        calculate_five_hour_forecast(five_hour_percent, five_hour_reset, now_hm);
     // Silent forecast paths must keep a session-window exhaustion visible.
     let silent_health = if five_hour_forecast
         .as_ref()
@@ -1936,11 +2084,7 @@ pub fn pacing_forecast_with_cycle_days(
             Some(30.0)
         };
 
-        let pace = if burn_rate > 0.001 {
-            pace_ratio
-        } else {
-            0.0
-        };
+        let pace = if burn_rate > 0.001 { pace_ratio } else { 0.0 };
 
         let delta_days = runway_days.map(|rw| (rw - remaining_days).round() as i32);
         let week_exhaustion_date = runway_days.and_then(|rw| {
@@ -2058,7 +2202,8 @@ pub fn codex_week_pacing_forecast(
     const EARLY_AGE_SECS: i64 = 3_600;
     const HALF_DAY_SECS: i64 = 43_200;
 
-    let five_hour_forecast = calculate_five_hour_forecast(five_hour_percent, five_hour_reset, now_hm);
+    let five_hour_forecast =
+        calculate_five_hour_forecast(five_hour_percent, five_hour_reset, now_hm);
     let five_h_tight = five_hour_forecast
         .as_ref()
         .map(|fh| fh.is_exhausted_before_reset)
@@ -2184,9 +2329,7 @@ pub fn codex_week_pacing_forecast(
         );
     };
 
-    if consumed_pct <= 0.0
-        && week_consumed_range.is_none_or(|(_, high)| high <= 0.0)
-    {
+    if consumed_pct <= 0.0 && week_consumed_range.is_none_or(|(_, high)| high <= 0.0) {
         return make_forecast(
             None,
             None,
@@ -2331,15 +2474,7 @@ impl QuotaSnapshot {
                 Some(100),
                 Some("25.09. (12:53)".into()),
             ),
-            ProviderQuota::new(
-                ProviderId::Codex,
-                "Codex",
-                "OpenAI",
-                None,
-                None,
-                None,
-                None,
-            ),
+            ProviderQuota::new(ProviderId::Codex, "Codex", "OpenAI", None, None, None, None),
             ProviderQuota::new(
                 ProviderId::Claude,
                 "Claude",
@@ -2424,7 +2559,12 @@ fn apply_pool_refill_cap(
 /// Staffelstab-Variante der Pool-Ampel (Track 56): Die Reichweite des Pools (aktives Konto plus Standby, 15 % Notreserve)
 /// ersetzt die Eigenreichweite. Trägt der Pool bis zum frühesten Wochen-Reset, wird eine Tight-Warnung auf OnTrack gedämpft.
 /// Die Reichweite ist zum Berechnungszeitpunkt gemessen und um die verstrichene Zeit verkürzt.
-fn apply_pool_reach_cap(fc: &mut PacingForecast, reach: &PoolReach, now_epoch: i64, account_throttled: bool) {
+fn apply_pool_reach_cap(
+    fc: &mut PacingForecast,
+    reach: &PoolReach,
+    now_epoch: i64,
+    account_throttled: bool,
+) {
     if account_throttled {
         return;
     }
@@ -2510,12 +2650,14 @@ pub fn parse_codex_rate_limits(json_str: &str) -> Option<(Option<u8>, Option<u8>
     let value: serde_json::Value = serde_json::from_str(json_str).ok()?;
     let rate_limits = value.get("rateLimits")?;
 
-    let week = rate_limits.get("primary")
+    let week = rate_limits
+        .get("primary")
         .and_then(|p| p.get("usedPercent"))
         .and_then(|u| u.as_f64())
         .map(|used| 100u8.saturating_sub(used as u8));
 
-    let five_hour = rate_limits.get("secondary")
+    let five_hour = rate_limits
+        .get("secondary")
         .filter(|s| !s.is_null())
         .and_then(|s| s.get("usedPercent"))
         .and_then(|u| u.as_f64())
@@ -2550,7 +2692,12 @@ fn utc_epoch_to_local_month_day_hm(epoch: i64) -> (u32, u32, u32, u32) {
     let local = epoch + local_timezone_offset_minutes() as i64 * 60;
     let (_year, month, day) = days_to_ymd(local.div_euclid(86_400));
     let day_seconds = local.rem_euclid(86_400);
-    (month, day, (day_seconds / 3_600) as u32, ((day_seconds % 3_600) / 60) as u32)
+    (
+        month,
+        day,
+        (day_seconds / 3_600) as u32,
+        ((day_seconds % 3_600) / 60) as u32,
+    )
 }
 
 /// Builds one AGY account card from an entry of the `accounts` array of the
@@ -2631,9 +2778,7 @@ pub fn update_snapshot_with_agy_json(snapshot: &mut QuotaSnapshot, json_str: &st
         let Some(mut card) = agy_account_card(item) else {
             continue;
         };
-        let is_transient_unavailable = item
-            .get("auth_state")
-            .and_then(|value| value.as_str())
+        let is_transient_unavailable = item.get("auth_state").and_then(|value| value.as_str())
             == Some("unavailable")
             && card.five_hour_percent.is_none()
             && card.week_percent.is_none();
@@ -2667,15 +2812,27 @@ pub fn update_snapshot_with_agy_json(snapshot: &mut QuotaSnapshot, json_str: &st
         .unwrap_or(healthy.len() as i64);
     if pooled_count >= 2 || healthy.len() >= 2 {
         let now = current_utc_epoch();
-        let fallback_refill = value.get("pool_next_refill_epoch").and_then(|epoch| epoch.as_i64());
+        let fallback_refill = value
+            .get("pool_next_refill_epoch")
+            .and_then(|epoch| epoch.as_i64());
+        let rolling_24h = value.get("pool_rolling_24h").and_then(|r| {
+            let consumed = r.get("consumed_pct")?.as_f64()? as f32;
+            let span_s = r.get("span_seconds")?.as_i64()?;
+            Some((consumed, span_s))
+        });
         let members: Vec<PoolMember> = healthy
             .iter()
             .map(|&index| {
                 let card = &cards[index];
                 let (burn_pct_per_day, is_estimate) = card.pool_burn_and_estimate();
+                let cycle_elapsed_days = card
+                    .week_reset_epoch
+                    .filter(|&ep| ep > now)
+                    .map(|ep| ((7.0 * 86_400.0 - (ep - now) as f32) / 86_400.0).clamp(1.0, 7.0));
                 PoolMember {
                     remaining_pct: card.week_percent.unwrap_or(0) as f32,
                     burn_pct_per_day,
+                    cycle_elapsed_days,
                     reset_epoch: card.week_reset_epoch,
                     label: card.account_label.clone(),
                     is_active: card.is_active_account,
@@ -2683,11 +2840,16 @@ pub fn update_snapshot_with_agy_json(snapshot: &mut QuotaSnapshot, json_str: &st
                 }
             })
             .collect();
-        if let Some(reach) = pool_reach_from_members(&members, now, fallback_refill) {
+        if let Some(reach) =
+            pool_reach_with_rolling_24h(&members, now, fallback_refill, rolling_24h)
+        {
             for &index in &healthy {
                 cards[index].pool_reach = Some(reach.clone());
             }
-            if let Some(&active) = healthy.iter().find(|&&index| cards[index].is_active_account) {
+            if let Some(&active) = healthy
+                .iter()
+                .find(|&&index| cards[index].is_active_account)
+            {
                 cards[active].pool_next_refill_epoch = Some(reach.refill_epoch);
             }
         }
@@ -2701,14 +2863,22 @@ pub fn update_snapshot_with_agy_json(snapshot: &mut QuotaSnapshot, json_str: &st
         .unwrap_or(snapshot.providers.len());
     snapshot.providers.retain(|p| p.id != ProviderId::Agy);
     let insert_at = insert_at.min(snapshot.providers.len());
-    drop(snapshot.providers.splice(insert_at..insert_at, cards.drain(..)));
+    drop(
+        snapshot
+            .providers
+            .splice(insert_at..insert_at, cards.drain(..)),
+    );
     snapshot.has_throttle = snapshot.alarm_throttle();
     snapshot.last_updated = Some(Instant::now());
 }
 
 #[allow(dead_code)]
 pub fn update_snapshot_with_agy_tsv(snapshot: &mut QuotaSnapshot, tsv: &str) {
-    if let Some(agy) = snapshot.providers.iter_mut().find(|p| p.id == ProviderId::Agy) {
+    if let Some(agy) = snapshot
+        .providers
+        .iter_mut()
+        .find(|p| p.id == ProviderId::Agy)
+    {
         for line in tsv.lines() {
             let parts: Vec<&str> = line.split('\t').collect();
             if parts.len() < 4 {
@@ -2745,7 +2915,8 @@ pub fn update_snapshot_with_agy_tsv(snapshot: &mut QuotaSnapshot, tsv: &str) {
                 }
             }
         }
-        agy.is_throttled = agy.week_percent.unwrap_or(100) == 0 || agy.five_hour_percent.unwrap_or(100) == 0;
+        agy.is_throttled =
+            agy.week_percent.unwrap_or(100) == 0 || agy.five_hour_percent.unwrap_or(100) == 0;
     }
     snapshot.has_throttle = snapshot.alarm_throttle();
     snapshot.last_updated = Some(Instant::now());
@@ -2755,16 +2926,28 @@ pub fn update_snapshot_with_glm_json(snapshot: &mut QuotaSnapshot, json_str: &st
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else {
         return;
     };
-    let Some(limits) = value.get("data").and_then(|d| d.get("limits")).and_then(|l| l.as_array()) else {
+    let Some(limits) = value
+        .get("data")
+        .and_then(|d| d.get("limits"))
+        .and_then(|l| l.as_array())
+    else {
         return;
     };
 
-    if let Some(glm) = snapshot.providers.iter_mut().find(|p| p.id == ProviderId::Glm) {
+    if let Some(glm) = snapshot
+        .providers
+        .iter_mut()
+        .find(|p| p.id == ProviderId::Glm)
+    {
         for item in limits {
             let Some(limit_type) = item.get("type").and_then(|t| t.as_str()) else {
                 continue;
             };
-            let used_pct = item.get("percentage").and_then(|p| p.as_f64()).map(|f| f as u8).unwrap_or(0);
+            let used_pct = item
+                .get("percentage")
+                .and_then(|p| p.as_f64())
+                .map(|f| f as u8)
+                .unwrap_or(0);
             let remaining_pct = 100u8.saturating_sub(used_pct);
             let next_reset_ms = item.get("nextResetTime").and_then(|t| t.as_i64());
 
@@ -2794,7 +2977,8 @@ pub fn update_snapshot_with_glm_json(snapshot: &mut QuotaSnapshot, json_str: &st
                 }
             }
         }
-        glm.is_throttled = glm.week_percent.unwrap_or(100) == 0 || glm.five_hour_percent.unwrap_or(100) == 0;
+        glm.is_throttled =
+            glm.week_percent.unwrap_or(100) == 0 || glm.five_hour_percent.unwrap_or(100) == 0;
     }
     snapshot.has_throttle = snapshot.alarm_throttle();
     snapshot.last_updated = Some(Instant::now());
@@ -2830,11 +3014,11 @@ fn utc_epoch_to_local_parts(
         wSecond: 0,
         wMilliseconds: 0,
     };
-    let zone_ptr = time_zone_information
-        .map_or(std::ptr::null(), |zone| zone as *const WinTimeZoneInformation);
-    let converted = unsafe {
-        SystemTimeToTzSpecificLocalTime(zone_ptr, &universal_time, &mut local_time)
-    };
+    let zone_ptr = time_zone_information.map_or(std::ptr::null(), |zone| {
+        zone as *const WinTimeZoneInformation
+    });
+    let converted =
+        unsafe { SystemTimeToTzSpecificLocalTime(zone_ptr, &universal_time, &mut local_time) };
     if converted == 0 {
         return None;
     }
@@ -2942,9 +3126,7 @@ fn is_five_hour_exhaustion_confirmed(
     if explicit_five_hour_throttled {
         return true;
     }
-    if source == Some(CodexObservationSource::SessionLog)
-        && consumed.is_some_and(|c| c < 100.0)
-    {
+    if source == Some(CodexObservationSource::SessionLog) && consumed.is_some_and(|c| c < 100.0) {
         return false;
     }
     remaining == Some(0) || consumed.is_some_and(|c| c >= 100.0)
@@ -2952,7 +3134,10 @@ fn is_five_hour_exhaustion_confirmed(
 
 pub fn update_snapshot_with_codex_json(snapshot: &mut QuotaSnapshot, json_str: &str) {
     let value = serde_json::from_str::<serde_json::Value>(json_str).ok();
-    let codex = snapshot.providers.iter_mut().find(|p| p.id == ProviderId::Codex);
+    let codex = snapshot
+        .providers
+        .iter_mut()
+        .find(|p| p.id == ProviderId::Codex);
     let Some(codex) = codex else { return };
 
     // Every refresh replaces the observation. A missing or expired log must not
@@ -3010,7 +3195,9 @@ pub fn update_snapshot_with_codex_json(snapshot: &mut QuotaSnapshot, json_str: &
             .and_then(|v| v.as_array())
             .filter(|arr| arr.len() == 2)
             .and_then(|arr| Some((arr[0].as_f64()? as f32, arr[1].as_f64()? as f32)))
-            .filter(|(low, high)| (0.0..=100.0).contains(low) && (0.0..=100.0).contains(high) && low <= high);
+            .filter(|(low, high)| {
+                (0.0..=100.0).contains(low) && (0.0..=100.0).contains(high) && low <= high
+            });
         codex.week_confirmed_exhausted = is_week_exhaustion_confirmed(
             codex.week_percent,
             codex.week_consumed_pct,
@@ -3073,7 +3260,11 @@ pub fn apply_codex_fetch_output(snapshot: &mut QuotaSnapshot, stdout: Option<&st
         update_snapshot_with_codex_json(snapshot, json);
         return;
     }
-    if let Some(codex) = snapshot.providers.iter_mut().find(|p| p.id == ProviderId::Codex) {
+    if let Some(codex) = snapshot
+        .providers
+        .iter_mut()
+        .find(|p| p.id == ProviderId::Codex)
+    {
         codex.is_throttled = codex.provider_is_throttled();
     }
     snapshot.has_throttle = snapshot.alarm_throttle();
@@ -3131,13 +3322,23 @@ pub fn update_snapshot_with_claude_json(snapshot: &mut QuotaSnapshot, json_str: 
 }
 
 fn expire_retained_claude_at(snapshot: &mut QuotaSnapshot, now_epoch: i64) {
-    if let Some(claude) = snapshot.providers.iter_mut().find(|p| p.id == ProviderId::Claude) {
-        if claude.five_hour_reset_epoch.is_some_and(|epoch| now_epoch >= epoch) {
+    if let Some(claude) = snapshot
+        .providers
+        .iter_mut()
+        .find(|p| p.id == ProviderId::Claude)
+    {
+        if claude
+            .five_hour_reset_epoch
+            .is_some_and(|epoch| now_epoch >= epoch)
+        {
             claude.five_hour_percent = None;
             claude.five_hour_reset = None;
             claude.five_hour_reset_epoch = None;
         }
-        if claude.week_reset_epoch.is_some_and(|epoch| now_epoch >= epoch) {
+        if claude
+            .week_reset_epoch
+            .is_some_and(|epoch| now_epoch >= epoch)
+        {
             claude.week_percent = None;
             claude.week_reset = None;
             claude.week_reset_epoch = None;
@@ -3288,7 +3489,8 @@ pub fn fetch_live_snapshot(current: &QuotaSnapshot, show_qwen: bool) -> QuotaSna
 
     // 2. Fetch GLM
     let mut glm_cmd = Command::new("wsl.exe");
-    glm_cmd.creation_flags(CREATE_NO_WINDOW)
+    glm_cmd
+        .creation_flags(CREATE_NO_WINDOW)
         .arg("-d")
         .arg(&distro)
         .arg("--exec")
@@ -3303,7 +3505,8 @@ pub fn fetch_live_snapshot(current: &QuotaSnapshot, show_qwen: bool) -> QuotaSna
     }
 
     let mut codex_cmd = Command::new("wsl.exe");
-    codex_cmd.creation_flags(CREATE_NO_WINDOW)
+    codex_cmd
+        .creation_flags(CREATE_NO_WINDOW)
         .arg("-d")
         .arg(&distro)
         .arg("--exec")
@@ -3311,7 +3514,10 @@ pub fn fetch_live_snapshot(current: &QuotaSnapshot, show_qwen: bool) -> QuotaSna
         .arg("-c")
         .arg(include_str!("../tools/fetch_codex_quota.py"))
         .stdin(std::process::Stdio::null());
-    let codex_json = codex_cmd.output().ok().filter(|output| output.status.success());
+    let codex_json = codex_cmd
+        .output()
+        .ok()
+        .filter(|output| output.status.success());
     apply_codex_fetch_output(
         &mut updated,
         codex_json
@@ -3390,8 +3596,9 @@ pub fn fetch_live_snapshot(current: &QuotaSnapshot, show_qwen: bool) -> QuotaSna
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .unwrap_or("null"),
     );
-    if let Ok(output) = std::process::Command::new("/home/simon/projects/herdr-night-watch/tools/fetch_glm.sh")
-        .output()
+    if let Ok(output) =
+        std::process::Command::new("/home/simon/projects/herdr-night-watch/tools/fetch_glm.sh")
+            .output()
     {
         if output.status.success() {
             let json = String::from_utf8_lossy(&output.stdout);
@@ -3402,10 +3609,14 @@ pub fn fetch_live_snapshot(current: &QuotaSnapshot, show_qwen: bool) -> QuotaSna
         .arg("-c")
         .arg(include_str!("../tools/fetch_codex_quota.py"))
         .stdin(std::process::Stdio::null())
-        .output().ok().filter(|output| output.status.success());
+        .output()
+        .ok()
+        .filter(|output| output.status.success());
     apply_codex_fetch_output(
         &mut updated,
-        codex_json.as_ref().map(|output| output.stdout.as_slice())
+        codex_json
+            .as_ref()
+            .map(|output| output.stdout.as_slice())
             .and_then(|bytes| std::str::from_utf8(bytes).ok()),
     );
     let claude_json = std::process::Command::new("python3")
@@ -3481,7 +3692,10 @@ mod tests {
         assert_eq!(claude.author, "Anthropic");
         let claude_fc = claude.pacing_forecast();
         assert_eq!(claude_fc.localized_badge_text(Language::German), "Bereit");
-        assert_eq!(claude_fc.localized_summary_text(Language::German), "Telemetrie ausstehend");
+        assert_eq!(
+            claude_fc.localized_summary_text(Language::German),
+            "Telemetrie ausstehend"
+        );
     }
 
     #[test]
@@ -3568,13 +3782,19 @@ mod tests {
 
     #[test]
     fn provider_count_matches_the_baseline_card_set() {
-        assert_eq!(PROVIDER_COUNT, QuotaSnapshot::measured_baseline().providers.len());
+        assert_eq!(
+            PROVIDER_COUNT,
+            QuotaSnapshot::measured_baseline().providers.len()
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn provider_count_matches_the_default_order() {
-        assert_eq!(PROVIDER_COUNT, crate::window_settings::default_quota_order().len());
+        assert_eq!(
+            PROVIDER_COUNT,
+            crate::window_settings::default_quota_order().len()
+        );
     }
 
     #[test]
@@ -3816,7 +4036,12 @@ mod tests {
             Some(codex_reset_epoch_to_local(1790190000, "five_hour"))
         );
         assert!(snapshot.has_throttle);
-        assert!(codex.codex_pacing_forecast_at(1790189999, (2026, 9, 23), (18, 0)).five_hour_forecast.is_some());
+        assert!(
+            codex
+                .codex_pacing_forecast_at(1790189999, (2026, 9, 23), (18, 0))
+                .five_hour_forecast
+                .is_some()
+        );
 
         update_snapshot_with_codex_json(&mut snapshot, "null");
         let codex = snapshot.get(ProviderId::Codex).unwrap();
@@ -3852,19 +4077,11 @@ mod tests {
         };
 
         assert_eq!(
-            codex_reset_epoch_to_local_with_timezone(
-                1_792_891_800,
-                "five_hour",
-                Some(&berlin),
-            ),
+            codex_reset_epoch_to_local_with_timezone(1_792_891_800, "five_hour", Some(&berlin),),
             "02:30"
         );
         assert_eq!(
-            codex_reset_epoch_to_local_with_timezone(
-                1_774_747_800,
-                "five_hour",
-                Some(&berlin),
-            ),
+            codex_reset_epoch_to_local_with_timezone(1_774_747_800, "five_hour", Some(&berlin),),
             "03:30"
         );
 
@@ -3917,8 +4134,18 @@ mod tests {
         // The five-hour forecast is time-of-day based; pin it to the capture
         // (11 % remaining, reset 12:37 at 12:06) regardless of host timezone.
         fc.five_hour_forecast = calculate_five_hour_forecast(Some(11), Some("12:37"), (12, 6));
-        let month = runway_light(glm.is_throttled, glm.week_percent.unwrap_or(100), false, &fc);
-        let five = runway_light(glm.is_throttled, glm.five_hour_percent.unwrap_or(100), true, &fc);
+        let month = runway_light(
+            glm.is_throttled,
+            glm.week_percent.unwrap_or(100),
+            false,
+            &fc,
+        );
+        let five = runway_light(
+            glm.is_throttled,
+            glm.five_hour_percent.unwrap_or(100),
+            true,
+            &fc,
+        );
         assert_eq!(
             month.color,
             RunwayColor::Green,
@@ -3957,7 +4184,10 @@ mod tests {
         fc.pace_ratio = Some(0.96);
         fc.runway_days = Some(1.3);
         fc.remaining_days = 1.0;
-        assert_eq!(runway_light(false, 17, false, &fc).color, RunwayColor::Green);
+        assert_eq!(
+            runway_light(false, 17, false, &fc).color,
+            RunwayColor::Green
+        );
         // AGY five-hour: 98 % remaining, runway outlives the reset.
         fc.five_hour_forecast = Some(FiveHourForecast {
             burn_rate: 0.1,
@@ -3971,7 +4201,10 @@ mod tests {
         assert_eq!(runway_light(false, 98, true, &fc).color, RunwayColor::Green);
         // Throttled provider: gray everywhere.
         assert_eq!(runway_light(true, 0, false, &fc).color, RunwayColor::Gray);
-        assert_eq!(pace_light(true, 0, &runway_light(true, 0, false, &fc), Some(0.5)), RunwayColor::Gray);
+        assert_eq!(
+            pace_light(true, 0, &runway_light(true, 0, false, &fc), Some(0.5)),
+            RunwayColor::Gray
+        );
     }
 
     #[test]
@@ -4032,10 +4265,16 @@ mod tests {
         let green = runway_light(false, 100, false, &fc);
         assert_eq!(green.color, RunwayColor::Green);
         assert_eq!(pace_light(false, 100, &green, None), RunwayColor::Gray);
-        assert_eq!(pace_light(false, 100, &green, Some(1.0)), RunwayColor::Yellow);
+        assert_eq!(
+            pace_light(false, 100, &green, Some(1.0)),
+            RunwayColor::Yellow
+        );
         fc.pace_ratio = Some(1.25);
         let green2 = runway_light(false, 100, false, &fc);
-        assert_eq!(pace_light(false, 100, &green2, Some(1.25)), RunwayColor::Yellow);
+        assert_eq!(
+            pace_light(false, 100, &green2, Some(1.25)),
+            RunwayColor::Yellow
+        );
     }
 
     #[test]
@@ -4125,9 +4364,20 @@ mod tests {
             Some(now),
         );
         assert_eq!(fc.health, PacingHealth::Tight);
-        assert!(fc.five_hour_forecast.as_ref().unwrap().is_exhausted_before_reset);
-        assert_eq!(fc.localized_upper_line(Language::German), "-3 Stunden (13:34)");
-        assert_eq!(fc.localized_upper_line(Language::English), "-3 hours (13:34)");
+        assert!(
+            fc.five_hour_forecast
+                .as_ref()
+                .unwrap()
+                .is_exhausted_before_reset
+        );
+        assert_eq!(
+            fc.localized_upper_line(Language::German),
+            "-3 Stunden (13:34)"
+        );
+        assert_eq!(
+            fc.localized_upper_line(Language::English),
+            "-3 hours (13:34)"
+        );
     }
 
     #[test]
@@ -4145,10 +4395,22 @@ mod tests {
             Some(today),
             Some(now),
         );
-        assert_eq!(codex_fc.localized_badge_text(Language::German), "Gedrosselt");
-        assert_eq!(codex_fc.localized_badge_text(Language::English), "Throttled");
-        assert_eq!(codex_fc.localized_summary_text(Language::German), "Reset 23.09.");
-        assert_eq!(codex_fc.localized_summary_text(Language::English), "Reset 23.09.");
+        assert_eq!(
+            codex_fc.localized_badge_text(Language::German),
+            "Gedrosselt"
+        );
+        assert_eq!(
+            codex_fc.localized_badge_text(Language::English),
+            "Throttled"
+        );
+        assert_eq!(
+            codex_fc.localized_summary_text(Language::German),
+            "Reset 23.09."
+        );
+        assert_eq!(
+            codex_fc.localized_summary_text(Language::English),
+            "Reset 23.09."
+        );
 
         // GLM surplus: >14 days delta maps to +>30 Tage Reserve / +>30 days reserve
         let glm_fc = pacing_forecast_for(
@@ -4160,10 +4422,22 @@ mod tests {
             Some(today),
             Some(now),
         );
-        assert_eq!(glm_fc.localized_upper_line(Language::German), "+4h 39m Reserve (21:20)");
-        assert_eq!(glm_fc.localized_upper_line(Language::English), "+4h 39m reserve (21:20)");
-        assert_eq!(glm_fc.localized_lower_line(Language::German), "+>30 Tage Reserve");
-        assert_eq!(glm_fc.localized_lower_line(Language::English), "+>30 days reserve");
+        assert_eq!(
+            glm_fc.localized_upper_line(Language::German),
+            "+4h 39m Reserve (21:20)"
+        );
+        assert_eq!(
+            glm_fc.localized_upper_line(Language::English),
+            "+4h 39m reserve (21:20)"
+        );
+        assert_eq!(
+            glm_fc.localized_lower_line(Language::German),
+            "+>30 Tage Reserve"
+        );
+        assert_eq!(
+            glm_fc.localized_lower_line(Language::English),
+            "+>30 days reserve"
+        );
 
         // AGI surplus: minimal burn DE = "+>30 Tage Reserve", EN = "+>30 days reserve"
         let agi_fc = pacing_forecast_for(
@@ -4175,10 +4449,22 @@ mod tests {
             Some(today),
             Some(now),
         );
-        assert_eq!(agi_fc.localized_upper_line(Language::German), "+>24h Reserve");
-        assert_eq!(agi_fc.localized_upper_line(Language::English), "+>24h reserve");
-        assert_eq!(agi_fc.localized_lower_line(Language::German), "+>30 Tage Reserve");
-        assert_eq!(agi_fc.localized_lower_line(Language::English), "+>30 days reserve");
+        assert_eq!(
+            agi_fc.localized_upper_line(Language::German),
+            "+>24h Reserve"
+        );
+        assert_eq!(
+            agi_fc.localized_upper_line(Language::English),
+            "+>24h reserve"
+        );
+        assert_eq!(
+            agi_fc.localized_lower_line(Language::German),
+            "+>30 Tage Reserve"
+        );
+        assert_eq!(
+            agi_fc.localized_lower_line(Language::English),
+            "+>30 days reserve"
+        );
 
         // Tight: DE = "-3 Tage (20.09.)", EN = "-3 days (20.09)"
         let tight_fc = pacing_forecast_for(
@@ -4190,8 +4476,14 @@ mod tests {
             Some(today),
             Some(now),
         );
-        assert_eq!(tight_fc.localized_lower_line(Language::German), "-3 Tage (20.09.)");
-        assert_eq!(tight_fc.localized_lower_line(Language::English), "-3 days (20.09)");
+        assert_eq!(
+            tight_fc.localized_lower_line(Language::German),
+            "-3 Tage (20.09.)"
+        );
+        assert_eq!(
+            tight_fc.localized_lower_line(Language::English),
+            "-3 days (20.09)"
+        );
     }
 
     #[test]
@@ -4212,10 +4504,20 @@ mod tests {
         assert_eq!(fc.health, PacingHealth::Surplus);
         assert_eq!(fc.localized_upper_line(Language::English), "+>24h reserve");
         assert_eq!(fc.localized_upper_line(Language::German), "+>24h Reserve");
-        assert_eq!(fc.localized_lower_line(Language::English), "+>30 days reserve");
+        assert_eq!(
+            fc.localized_lower_line(Language::English),
+            "+>30 days reserve"
+        );
     }
 
-    fn agy_account_json(id: &str, label: &str, is_active: bool, five: u8, week: u8, week_reset: &str) -> String {
+    fn agy_account_json(
+        id: &str,
+        label: &str,
+        is_active: bool,
+        five: u8,
+        week: u8,
+        week_reset: &str,
+    ) -> String {
         format!(
             r#"{{"id":"{id}","label":"{label}","email":"{label}@example.invalid","is_active":{is_active},"auth_state":"ok","five_hour_pct":{five},"five_hour_reset":null,"week_pct":{week},"week_reset":"{week_reset}"}}"#
         )
@@ -4230,7 +4532,11 @@ mod tests {
     }
 
     fn agy_cards(snapshot: &QuotaSnapshot) -> Vec<&ProviderQuota> {
-        snapshot.providers.iter().filter(|p| p.id == ProviderId::Agy).collect()
+        snapshot
+            .providers
+            .iter()
+            .filter(|p| p.id == ProviderId::Agy)
+            .collect()
     }
 
     #[test]
@@ -4251,12 +4557,17 @@ mod tests {
         assert_eq!(cards[0].account_id.as_deref(), Some("acc1"));
         assert_eq!(cards[1].account_id.as_deref(), Some("acc2"));
         assert_eq!(cards[1].account_label.as_deref(), Some("work"));
-        assert_eq!(cards[1].account_email.as_deref(), Some("work@example.invalid"));
+        assert_eq!(
+            cards[1].account_email.as_deref(),
+            Some("work@example.invalid")
+        );
         assert!(!cards[0].is_active_account);
         assert!(cards[1].is_active_account);
         assert_eq!(cards[1].week_percent, Some(99));
         assert_eq!(cards[1].five_hour_percent, Some(98));
-        let card = snapshot.get_card(ProviderId::Agy, Some("acc2")).expect("acc2 card");
+        let card = snapshot
+            .get_card(ProviderId::Agy, Some("acc2"))
+            .expect("acc2 card");
         assert_eq!(card.week_percent, Some(99));
         assert!(snapshot.get_card(ProviderId::Agy, None).is_none());
         // The other providers keep their positions around the AGY block.
@@ -4290,7 +4601,14 @@ mod tests {
     fn agy_json_null_or_invalid_keeps_the_previous_cards() {
         let mut snapshot = QuotaSnapshot::measured_baseline();
         let json = agy_pool_json(
-            &[agy_account_json("acc1", "personal", true, 40, 70, "2026-11-27T08:08:12Z")],
+            &[agy_account_json(
+                "acc1",
+                "personal",
+                true,
+                40,
+                70,
+                "2026-11-27T08:08:12Z",
+            )],
             1,
             None,
         );
@@ -4318,8 +4636,13 @@ mod tests {
         update_snapshot_with_agy_json(&mut snapshot, &json);
 
         assert!(!snapshot.has_throttle);
-        let reserve = snapshot.get_card(ProviderId::Agy, Some("acc1")).expect("acc1 card");
-        assert!(reserve.provider_is_throttled(), "the reserve card still shows its depletion");
+        let reserve = snapshot
+            .get_card(ProviderId::Agy, Some("acc1"))
+            .expect("acc1 card");
+        assert!(
+            reserve.provider_is_throttled(),
+            "the reserve card still shows its depletion"
+        );
         assert!(!reserve.multi_account_alarm_allowed(&snapshot.providers));
     }
 
@@ -4366,12 +4689,27 @@ mod tests {
         );
         let mut snapshot = QuotaSnapshot::measured_baseline();
         update_snapshot_with_agy_json(&mut snapshot, &earlier);
-        let active = snapshot.get_card(ProviderId::Agy, Some("acc2")).expect("acc2 card");
+        let active = snapshot
+            .get_card(ProviderId::Agy, Some("acc2"))
+            .expect("acc2 card");
         assert_eq!(active.pool_next_refill_epoch, Some(refill));
-        assert_eq!(snapshot.get_card(ProviderId::Agy, Some("acc1")).expect("acc1").pool_next_refill_epoch, None);
+        assert_eq!(
+            snapshot
+                .get_card(ProviderId::Agy, Some("acc1"))
+                .expect("acc1")
+                .pool_next_refill_epoch,
+            None
+        );
 
         let later = agy_pool_json(
-            &[agy_account_json("acc2", "work", true, 98, 40, "2099-11-20T08:08:12Z")],
+            &[agy_account_json(
+                "acc2",
+                "work",
+                true,
+                98,
+                40,
+                "2099-11-20T08:08:12Z",
+            )],
             2,
             Some(refill),
         );
@@ -4382,14 +4720,24 @@ mod tests {
     #[test]
     fn iso_utc_timestamps_convert_to_epoch_seconds() {
         assert_eq!(iso_utc_to_epoch("1970-01-02T00:00:00Z"), Some(86_400));
-        assert_eq!(iso_utc_to_epoch("2026-11-23T23:29:00Z"), Some(1_795_476_540));
-        assert_eq!(iso_utc_to_epoch("2026-11-23T23:29:07.123Z"), Some(1_795_476_547));
+        assert_eq!(
+            iso_utc_to_epoch("2026-11-23T23:29:00Z"),
+            Some(1_795_476_540)
+        );
+        assert_eq!(
+            iso_utc_to_epoch("2026-11-23T23:29:07.123Z"),
+            Some(1_795_476_547)
+        );
         assert_eq!(iso_utc_to_epoch("2026-11-23T23:29:00"), None);
         assert_eq!(iso_utc_to_epoch("2026-13-01T00:00:00Z"), None);
         assert_eq!(iso_utc_to_epoch("garbage"), None);
     }
 
-    fn tight_forecast(health: PacingHealth, runway_days: Option<f32>, five_hour_exhausted: bool) -> PacingForecast {
+    fn tight_forecast(
+        health: PacingHealth,
+        runway_days: Option<f32>,
+        five_hour_exhausted: bool,
+    ) -> PacingForecast {
         let five_hour_forecast = five_hour_exhausted.then(|| FiveHourForecast {
             burn_rate: 1.0,
             pace_ratio: 1.5,
@@ -4480,8 +4828,12 @@ mod tests {
             if before / 3_600 != after / 3_600 {
                 continue; // Stundenwechsel während des Tests: nicht auswertbar
             }
-            let (_month, _day, display_hour, _display_minute) = utc_epoch_to_local_month_day_hm(before);
-            assert_eq!(hour, display_hour, "Forecast-Uhr und Resetanzeige liegen auseinander");
+            let (_month, _day, display_hour, _display_minute) =
+                utc_epoch_to_local_month_day_hm(before);
+            assert_eq!(
+                hour, display_hour,
+                "Forecast-Uhr und Resetanzeige liegen auseinander"
+            );
             return;
         }
     }
@@ -4493,7 +4845,10 @@ mod tests {
         apply_pool_refill_cap(&mut throttled, Some(now + 43_200), now, true);
         assert_eq!(throttled.health, PacingHealth::Tight);
         assert!(!throttled.pool_covered);
-        assert_ne!(runway_light(false, 40, false, &throttled).color, RunwayColor::Green);
+        assert_ne!(
+            runway_light(false, 40, false, &throttled).color,
+            RunwayColor::Green
+        );
         assert!(!throttled.week_pace_text(Language::German).contains("Pool"));
     }
 
@@ -4510,7 +4865,10 @@ mod tests {
         assert!(covered.pool_covered);
         let covered_light = runway_light(false, 40, false, &covered);
         assert_eq!(covered_light.color, RunwayColor::Green);
-        assert_eq!(week_pace_light(false, 40, &covered_light, &covered), RunwayColor::Green);
+        assert_eq!(
+            week_pace_light(false, 40, &covered_light, &covered),
+            RunwayColor::Green
+        );
 
         // Derselbe Einzelkonto-Forecast, aber Refill in 2 Tagen: keine Abdeckung, die Warnung bleibt rot.
         let mut uncovered = tight_forecast(PacingHealth::Tight, Some(1.0), false);
@@ -4523,16 +4881,25 @@ mod tests {
         // Die historische Burnrate (Defizit im Text) bleibt; nur der Pool-Hinweis kommt dazu.
         let base = covered.week_pace_base_text(Language::German);
         assert!(base.contains("Defizit"), "Burnrate-Text fehlt: {base}");
-        assert_eq!(covered.week_pace_text(Language::German), format!("{base} · Pool deckt bis Refill"));
+        assert_eq!(
+            covered.week_pace_text(Language::German),
+            format!("{base} · Pool deckt bis Refill")
+        );
         assert_eq!(
             covered.week_pace_text(Language::English),
-            format!("{} · pool covers until refill", covered.week_pace_base_text(Language::English))
+            format!(
+                "{} · pool covers until refill",
+                covered.week_pace_base_text(Language::English)
+            )
         );
 
         // Ein leergelaufenes Wochenkontingent bleibt rot, auch mit Refill in Reichweite.
         let mut depleted = tight_forecast(PacingHealth::Tight, Some(1.0), false);
         apply_pool_refill_cap(&mut depleted, Some(in_days(0.5)), now, false);
-        assert_eq!(runway_light(false, 0, false, &depleted).color, RunwayColor::Red);
+        assert_eq!(
+            runway_light(false, 0, false, &depleted).color,
+            RunwayColor::Red
+        );
     }
 
     #[test]
@@ -4544,7 +4911,9 @@ mod tests {
         );
         let mut snapshot = QuotaSnapshot::measured_baseline();
         update_snapshot_with_agy_json(&mut snapshot, &json);
-        let card = snapshot.get_card(ProviderId::Agy, Some("acc2")).expect("acc2 card");
+        let card = snapshot
+            .get_card(ProviderId::Agy, Some("acc2"))
+            .expect("acc2 card");
         assert_eq!(card.auth_error.as_deref(), Some("Login erneuern"));
     }
 
@@ -4557,20 +4926,35 @@ mod tests {
         );
         let mut snapshot = QuotaSnapshot::measured_baseline();
         update_snapshot_with_agy_json(&mut snapshot, &json);
-        let card = snapshot.get_card(ProviderId::Agy, Some("acc2")).expect("acc2 card");
+        let card = snapshot
+            .get_card(ProviderId::Agy, Some("acc2"))
+            .expect("acc2 card");
         assert_eq!(card.auth_error.as_deref(), Some("Re-login required"));
     }
 
     #[test]
     fn ok_auth_state_adds_no_error() {
         let json = agy_pool_json(
-            &[agy_account_json("acc2", "work", true, 90, 90, "2026-11-27T08:08:12Z")],
+            &[agy_account_json(
+                "acc2",
+                "work",
+                true,
+                90,
+                90,
+                "2026-11-27T08:08:12Z",
+            )],
             1,
             None,
         );
         let mut snapshot = QuotaSnapshot::measured_baseline();
         update_snapshot_with_agy_json(&mut snapshot, &json);
-        assert_eq!(snapshot.get_card(ProviderId::Agy, Some("acc2")).expect("acc2 card").auth_error, None);
+        assert_eq!(
+            snapshot
+                .get_card(ProviderId::Agy, Some("acc2"))
+                .expect("acc2 card")
+                .auth_error,
+            None
+        );
     }
 
     #[test]
@@ -4596,7 +4980,9 @@ mod tests {
         );
         update_snapshot_with_agy_json(&mut snapshot, &flaky);
 
-        let privat = snapshot.get_card(ProviderId::Agy, Some("acc1")).expect("acc1 card");
+        let privat = snapshot
+            .get_card(ProviderId::Agy, Some("acc1"))
+            .expect("acc1 card");
         assert_eq!(privat.five_hour_percent, Some(88));
         assert_eq!(privat.week_percent, Some(97));
         assert_eq!(privat.auth_error, None);
@@ -4605,7 +4991,14 @@ mod tests {
     #[test]
     fn relogin_required_is_not_masked_by_previous_slot_quota() {
         let healthy = agy_pool_json(
-            &[agy_account_json("acc1", "privat", true, 88, 97, "2026-12-02T11:12:28Z")],
+            &[agy_account_json(
+                "acc1",
+                "privat",
+                true,
+                88,
+                97,
+                "2026-12-02T11:12:28Z",
+            )],
             1,
             None,
         );
@@ -4619,7 +5012,9 @@ mod tests {
         );
         update_snapshot_with_agy_json(&mut snapshot, &relogin);
 
-        let privat = snapshot.get_card(ProviderId::Agy, Some("acc1")).expect("acc1 card");
+        let privat = snapshot
+            .get_card(ProviderId::Agy, Some("acc1"))
+            .expect("acc1 card");
         assert_eq!(privat.five_hour_percent, None);
         assert_eq!(privat.week_percent, None);
         assert_eq!(privat.auth_error.as_deref(), Some("Login erneuern"));
@@ -4765,18 +5160,36 @@ mod tests {
             Some(now),
         );
         // 5h must reflect exhaustion before reset with exact time
-        assert_eq!(fc.five_hour_runway_text(Language::German), "Leer in: ~0m (16:46)");
+        assert_eq!(
+            fc.five_hour_runway_text(Language::German),
+            "Leer in: ~0m (16:46)"
+        );
         assert!(fc.five_hour_pace_text(Language::German).contains("Defizit"));
 
         // Week limit has 62% remaining and MUST NOT be throttled or show ~0h!
         let rw_days = fc.runway_days.expect("week runway must be calculated");
-        assert!(rw_days >= 4.0, "runway days was {}, expected >= 4.0", rw_days);
+        assert!(
+            rw_days >= 4.0,
+            "runway days was {}, expected >= 4.0",
+            rw_days
+        );
         let week_text_de = fc.week_runway_text(Language::German);
-        assert!(week_text_de.contains("Tage"), "week_text_de was '{}', expected 'Tage'", week_text_de);
-        assert!(!week_text_de.contains("~0h"), "week limit must NEVER show ~0h when quota is 62%!");
+        assert!(
+            week_text_de.contains("Tage"),
+            "week_text_de was '{}', expected 'Tage'",
+            week_text_de
+        );
+        assert!(
+            !week_text_de.contains("~0h"),
+            "week limit must NEVER show ~0h when quota is 62%!"
+        );
         let week_pace_de = fc.week_pace_text(Language::German);
         assert!(!week_pace_de.is_empty(), "week pace text must not be empty");
-        assert!(week_pace_de.contains("Reserve"), "week pace was '{}', expected Reserve", week_pace_de);
+        assert!(
+            week_pace_de.contains("Reserve"),
+            "week pace was '{}', expected Reserve",
+            week_pace_de
+        );
     }
 
     #[test]
@@ -4822,8 +5235,10 @@ mod tests {
     fn test_format_reset_time_phrase_simon_screenshot() {
         // Simon's scenario: 2026-09-23 at 12:36, reset on "23.09. (19:00)"
         let now_dt = (2026, 9, 23, 12, 36);
-        let phrase_de = format_reset_time_phrase(Some("23.09. (19:00)"), false, Language::German, now_dt);
-        let phrase_en = format_reset_time_phrase(Some("23.09. (19:00)"), false, Language::English, now_dt);
+        let phrase_de =
+            format_reset_time_phrase(Some("23.09. (19:00)"), false, Language::German, now_dt);
+        let phrase_en =
+            format_reset_time_phrase(Some("23.09. (19:00)"), false, Language::English, now_dt);
         assert_eq!(phrase_de, "in ~6h (heute 19:00)");
         assert_eq!(phrase_en, "in ~6h (today 19:00)");
     }
@@ -4862,15 +5277,23 @@ mod tests {
         assert!(fc.week_is_estimate);
         assert!((fc.runway_days.unwrap() - 4.0).abs() < 0.0001);
         assert!((fc.pace_ratio.unwrap() - 1.4).abs() < 0.0001);
-        assert_eq!(fc.week_runway_text(Language::German), "Reicht ~4.0 Tage (28.09)");
+        assert_eq!(
+            fc.week_runway_text(Language::German),
+            "Reicht ~4.0 Tage (28.09)"
+        );
         assert!(fc.week_pace_text(Language::German).contains("~-2d Defizit"));
     }
 
     #[test]
     fn codex_october_screenshot_has_reserve_instead_of_three_day_deficit() {
         let fc = pacing_forecast_for(
-            false, Some(95), Some("18.10. (07:35)"), None, None,
-            Some((2026, 10, 11)), Some((18, 4)),
+            false,
+            Some(95),
+            Some("18.10. (07:35)"),
+            None,
+            None,
+            Some((2026, 10, 11)),
+            Some((18, 4)),
         );
         let elapsed = 629.0 / 1440.0; // 07:35 to 18:04 on cycle day one.
         assert!((fc.remaining_days - (7.0 - elapsed)).abs() < 0.0001);
@@ -4886,8 +5309,13 @@ mod tests {
     #[test]
     fn weekly_pace_on_day_one_uses_one_day_floor_and_estimate_flag() {
         let fc = pacing_forecast_for(
-            false, Some(95), Some("18.10. (07:35)"), None, None,
-            Some((2026, 10, 11)), Some((8, 35)),
+            false,
+            Some(95),
+            Some("18.10. (07:35)"),
+            None,
+            None,
+            Some((2026, 10, 11)),
+            Some((8, 35)),
         );
         // 1 hour into cycle with 5% used must not extrapolate to 8.4x/day alarm.
         assert!(fc.week_is_estimate);
@@ -4899,10 +5327,17 @@ mod tests {
 
     #[test]
     fn exact_weekly_reset_handles_year_boundary_and_same_day() {
-        assert!((remaining_days_at(Some("02.01. (06:00)"), (2026, 12, 31), (18, 0))
-            .unwrap() - 1.5).abs() < 0.0001);
-        assert!((remaining_days_at(Some("11.10. (19:00)"), (2026, 10, 11), (18, 0))
-            .unwrap() - 1.0 / 24.0).abs() < 0.0001);
+        assert!(
+            (remaining_days_at(Some("02.01. (06:00)"), (2026, 12, 31), (18, 0)).unwrap() - 1.5)
+                .abs()
+                < 0.0001
+        );
+        assert!(
+            (remaining_days_at(Some("11.10. (19:00)"), (2026, 10, 11), (18, 0)).unwrap()
+                - 1.0 / 24.0)
+                .abs()
+                < 0.0001
+        );
     }
 
     #[test]
@@ -4910,33 +5345,28 @@ mod tests {
         let now_dt = (2026, 9, 23, 12, 36); // Wednesday noon
 
         // Tomorrow at 19:00 -> in ~1d 6h
-        let phrase_tomorrow = format_reset_time_phrase(Some("24.09. (19:00)"), false, Language::German, now_dt);
+        let phrase_tomorrow =
+            format_reset_time_phrase(Some("24.09. (19:00)"), false, Language::German, now_dt);
         assert_eq!(phrase_tomorrow, "in ~1d 6h (24.09. 19:00)");
 
         // Friday at 12:53 -> in ~2d
-        let phrase_fri = format_reset_time_phrase(Some("25.09. (12:53)"), false, Language::German, now_dt);
+        let phrase_fri =
+            format_reset_time_phrase(Some("25.09. (12:53)"), false, Language::German, now_dt);
         assert_eq!(phrase_fri, "in ~2d (25.09. 12:53)");
 
         // Over the weekend to Monday 19:00 -> in ~5d 6h
-        let phrase_mon = format_reset_time_phrase(Some("28.09. (19:00)"), false, Language::German, now_dt);
+        let phrase_mon =
+            format_reset_time_phrase(Some("28.09. (19:00)"), false, Language::German, now_dt);
         assert_eq!(phrase_mon, "in ~5d 6h (28.09. 19:00)");
     }
 
     #[test]
     fn test_format_reset_time_phrase_shows_days_and_hours() {
         let now_dt = (2026, 9, 24, 10, 28);
-        let phrase_de = format_reset_time_phrase(
-            Some("30.09. (19:44)"),
-            false,
-            Language::German,
-            now_dt,
-        );
-        let phrase_en = format_reset_time_phrase(
-            Some("30.09. (19:44)"),
-            false,
-            Language::English,
-            now_dt,
-        );
+        let phrase_de =
+            format_reset_time_phrase(Some("30.09. (19:44)"), false, Language::German, now_dt);
+        let phrase_en =
+            format_reset_time_phrase(Some("30.09. (19:44)"), false, Language::English, now_dt);
         assert_eq!(phrase_de, "in ~6d 9h (30.09. 19:44)");
         assert_eq!(phrase_en, "in ~6d 9h (30.09. 19:44)");
     }
@@ -4944,15 +5374,19 @@ mod tests {
     #[test]
     fn test_format_reset_time_phrase_under_one_hour_and_due() {
         let now_dt = (2026, 9, 23, 18, 20); // 40 minutes before 19:00
-        let phrase_de = format_reset_time_phrase(Some("23.09. (19:00)"), false, Language::German, now_dt);
-        let phrase_en = format_reset_time_phrase(Some("23.09. (19:00)"), false, Language::English, now_dt);
+        let phrase_de =
+            format_reset_time_phrase(Some("23.09. (19:00)"), false, Language::German, now_dt);
+        let phrase_en =
+            format_reset_time_phrase(Some("23.09. (19:00)"), false, Language::English, now_dt);
         assert_eq!(phrase_de, "in 40m (heute 19:00)");
         assert_eq!(phrase_en, "in 40m (today 19:00)");
 
         // Passed reset time -> in Kürze / soon
         let now_past = (2026, 9, 23, 19, 5);
-        let phrase_due_de = format_reset_time_phrase(Some("23.09. (19:00)"), false, Language::German, now_past);
-        let phrase_due_en = format_reset_time_phrase(Some("23.09. (19:00)"), false, Language::English, now_past);
+        let phrase_due_de =
+            format_reset_time_phrase(Some("23.09. (19:00)"), false, Language::German, now_past);
+        let phrase_due_en =
+            format_reset_time_phrase(Some("23.09. (19:00)"), false, Language::English, now_past);
         assert_eq!(phrase_due_de, "in Kürze (19:00)");
         assert_eq!(phrase_due_en, "soon (19:00)");
     }
@@ -4967,15 +5401,19 @@ mod tests {
     #[test]
     fn test_format_reset_time_phrase_date_only_and_month_rollover() {
         let now_dt = (2026, 9, 23, 12, 0);
-        let phrase_date_only_de = format_reset_time_phrase(Some("25.09."), false, Language::German, now_dt);
-        let phrase_date_only_en = format_reset_time_phrase(Some("25.09."), false, Language::English, now_dt);
+        let phrase_date_only_de =
+            format_reset_time_phrase(Some("25.09."), false, Language::German, now_dt);
+        let phrase_date_only_en =
+            format_reset_time_phrase(Some("25.09."), false, Language::English, now_dt);
         assert_eq!(phrase_date_only_de, "in ~48h (25.09.)");
         assert_eq!(phrase_date_only_en, "in ~48h (25.09.)");
 
         // Month boundary: Sept 30 20:00 to Oct 01 14:00 (18 hours)
         let now_sept30 = (2026, 9, 30, 20, 0);
-        let phrase_oct_de = format_reset_time_phrase(Some("01.10. (14:00)"), false, Language::German, now_sept30);
-        let phrase_oct_en = format_reset_time_phrase(Some("01.10. (14:00)"), false, Language::English, now_sept30);
+        let phrase_oct_de =
+            format_reset_time_phrase(Some("01.10. (14:00)"), false, Language::German, now_sept30);
+        let phrase_oct_en =
+            format_reset_time_phrase(Some("01.10. (14:00)"), false, Language::English, now_sept30);
         assert_eq!(phrase_oct_de, "in ~18h (01.10. 14:00)");
         assert_eq!(phrase_oct_en, "in ~18h (01.10. 14:00)");
     }
@@ -4985,22 +5423,42 @@ mod tests {
         let now_dt = (2026, 9, 23, 12, 36);
 
         // No schedule
-        assert_eq!(format_reset_time_phrase(None, false, Language::German, now_dt), "nicht terminiert");
-        assert_eq!(format_reset_time_phrase(None, false, Language::English, now_dt), "no schedule");
+        assert_eq!(
+            format_reset_time_phrase(None, false, Language::German, now_dt),
+            "nicht terminiert"
+        );
+        assert_eq!(
+            format_reset_time_phrase(None, false, Language::English, now_dt),
+            "no schedule"
+        );
 
         // 5h > 300m
-        assert_eq!(format_reset_time_phrase(Some("18:00"), true, Language::German, (2026, 9, 23, 12, 0)), "um 18:00");
-        assert_eq!(format_reset_time_phrase(Some("18:00"), true, Language::English, (2026, 9, 23, 12, 0)), "at 18:00");
+        assert_eq!(
+            format_reset_time_phrase(Some("18:00"), true, Language::German, (2026, 9, 23, 12, 0)),
+            "um 18:00"
+        );
+        assert_eq!(
+            format_reset_time_phrase(Some("18:00"), true, Language::English, (2026, 9, 23, 12, 0)),
+            "at 18:00"
+        );
 
         // Far future (>240h, e.g. monthly quota 20 days)
-        let phrase_monthly_de = format_reset_time_phrase(Some("13.10. (12:00)"), false, Language::German, now_dt);
-        let phrase_monthly_en = format_reset_time_phrase(Some("13.10. (12:00)"), false, Language::English, now_dt);
+        let phrase_monthly_de =
+            format_reset_time_phrase(Some("13.10. (12:00)"), false, Language::German, now_dt);
+        let phrase_monthly_en =
+            format_reset_time_phrase(Some("13.10. (12:00)"), false, Language::English, now_dt);
         assert_eq!(phrase_monthly_de, "in ~20d (13.10. 12:00)");
         assert_eq!(phrase_monthly_en, "in ~20d (13.10. 12:00)");
 
         // Unparseable raw fallback
-        assert_eq!(format_reset_time_phrase(Some("unbekannt"), false, Language::German, now_dt), "in unbekannt");
-        assert_eq!(format_reset_time_phrase(Some("unknown"), false, Language::English, now_dt), "in unknown");
+        assert_eq!(
+            format_reset_time_phrase(Some("unbekannt"), false, Language::German, now_dt),
+            "in unbekannt"
+        );
+        assert_eq!(
+            format_reset_time_phrase(Some("unknown"), false, Language::English, now_dt),
+            "in unknown"
+        );
     }
 
     fn codex_from_json(json_str: &str) -> ProviderQuota {
@@ -5016,9 +5474,19 @@ mod tests {
             r#"{{"is_throttled":true,"five_hour":{{"remaining_percent":0,"consumed_percent":100,"reset_epoch":{reset},"source":"app_server"}}}}"#
         ));
         assert_eq!(codex.five_hour_window_at(reset - 1).0, Some(0));
-        assert!(codex.codex_pacing_forecast_at(reset - 1, (2027, 1, 20), (11, 59)).five_hour_forecast.is_some());
+        assert!(
+            codex
+                .codex_pacing_forecast_at(reset - 1, (2027, 1, 20), (11, 59))
+                .five_hour_forecast
+                .is_some()
+        );
         assert_eq!(codex.five_hour_window_at(reset), (None, None));
-        assert!(codex.codex_pacing_forecast_at(reset, (2027, 1, 20), (12, 0)).five_hour_forecast.is_none());
+        assert!(
+            codex
+                .codex_pacing_forecast_at(reset, (2027, 1, 20), (12, 0))
+                .five_hour_forecast
+                .is_none()
+        );
         assert!(codex.provider_is_throttled_at(reset));
     }
 
@@ -5032,8 +5500,15 @@ mod tests {
         let before = codex.codex_pacing_forecast_at(observed, (2027, 1, 20), (10, 0));
         let after = codex.codex_pacing_forecast_at(reset - 1_800, (2027, 1, 20), (11, 30));
         assert_eq!(after.runway_days, Some(0.0));
-        assert_eq!(before.week_pace_text(Language::German), after.week_pace_text(Language::German));
-        assert!(after.week_pace_text(Language::German).contains("~-2h Defizit"));
+        assert_eq!(
+            before.week_pace_text(Language::German),
+            after.week_pace_text(Language::German)
+        );
+        assert!(
+            after
+                .week_pace_text(Language::German)
+                .contains("~-2h Defizit")
+        );
     }
 
     #[test]
@@ -5046,11 +5521,17 @@ mod tests {
         );
         let codex = codex_from_json(&json);
         let fc = codex.codex_pacing_forecast_at(obs_epoch, (2027, 1, 20), (12, 21));
-        assert_eq!(fc.week_state, WeekForecastState::Pending(WeekPendingReason::EarlyWindowAge));
+        assert_eq!(
+            fc.week_state,
+            WeekForecastState::Pending(WeekPendingReason::EarlyWindowAge)
+        );
         assert_eq!(fc.pace_ratio, None);
         assert_eq!(fc.runway_days, None);
         assert_eq!(fc.delta_days, None);
-        assert_eq!(fc.week_runway_text(Language::German), "Schätzung ausstehend");
+        assert_eq!(
+            fc.week_runway_text(Language::German),
+            "Schätzung ausstehend"
+        );
         assert_eq!(fc.week_runway_text(Language::English), "Estimate pending");
         assert_eq!(fc.week_pace_text(Language::German), "Datenbasis zu kurz");
         assert_eq!(fc.week_pace_text(Language::English), "Window too young");
@@ -5064,8 +5545,12 @@ mod tests {
         let json_59 = format!(
             r#"{{"week":{{"remaining_percent":98,"consumed_percent":2.0,"reset_epoch":{reset_epoch},"observed_epoch":{obs_59},"source":"app_server"}}}}"#
         );
-        let fc_59 = codex_from_json(&json_59).codex_pacing_forecast_at(obs_59, (2027, 1, 20), (12, 59));
-        assert_eq!(fc_59.week_state, WeekForecastState::Pending(WeekPendingReason::EarlyWindowAge));
+        let fc_59 =
+            codex_from_json(&json_59).codex_pacing_forecast_at(obs_59, (2027, 1, 20), (12, 59));
+        assert_eq!(
+            fc_59.week_state,
+            WeekForecastState::Pending(WeekPendingReason::EarlyWindowAge)
+        );
         assert_eq!(fc_59.pace_ratio, None);
 
         let obs_60 = window_start + 60 * 60;
@@ -5078,12 +5563,19 @@ mod tests {
         assert!(fc_60.week_is_estimate);
         let ratio = fc_60.pace_ratio.expect("pace ratio present at minute 60");
         assert!((ratio - 3.36).abs() < 0.01, "expected 3.36x, got {ratio}");
-        assert!(fc_60.week_pace_text(Language::German).contains("Pace: ~3.36x"));
+        assert!(
+            fc_60
+                .week_pace_text(Language::German)
+                .contains("Pace: ~3.36x")
+        );
         assert!(fc_60.week_runway_text(Language::German).contains("~"));
         let light = runway_light(false, 98, false, &fc_60);
         assert_eq!(light.color, RunwayColor::Gray);
         assert!(!light.red && !light.yellow);
-        assert_eq!(week_pace_light(false, 98, &light, &fc_60), RunwayColor::Gray);
+        assert_eq!(
+            week_pace_light(false, 98, &light, &fc_60),
+            RunwayColor::Gray
+        );
     }
 
     #[test]
@@ -5114,7 +5606,8 @@ mod tests {
         let json_1h = format!(
             r#"{{"week":{{"remaining_percent":98,"consumed_percent":2.0,"consumed_range":[1.5,2.5],"reset_epoch":{reset_epoch},"observed_epoch":{obs_1h},"source":"session_log"}}}}"#
         );
-        let fc_1h = codex_from_json(&json_1h).codex_pacing_forecast_at(obs_1h, (2027, 1, 20), (13, 0));
+        let fc_1h =
+            codex_from_json(&json_1h).codex_pacing_forecast_at(obs_1h, (2027, 1, 20), (13, 0));
         assert_eq!(fc_1h.week_state, WeekForecastState::ProvenDeficit);
         assert!(!fc_1h.week_is_estimate);
         let light_1h = runway_light(false, 98, false, &fc_1h);
@@ -5126,7 +5619,8 @@ mod tests {
         let json_6h = format!(
             r#"{{"week":{{"remaining_percent":98,"consumed_percent":2.0,"consumed_range":[1.5,2.5],"reset_epoch":{reset_epoch},"observed_epoch":{obs_6h},"source":"session_log"}}}}"#
         );
-        let fc_6h = codex_from_json(&json_6h).codex_pacing_forecast_at(obs_6h, (2027, 1, 20), (18, 0));
+        let fc_6h =
+            codex_from_json(&json_6h).codex_pacing_forecast_at(obs_6h, (2027, 1, 20), (18, 0));
         assert_eq!(fc_6h.week_state, WeekForecastState::Active);
         assert!(!fc_6h.week_is_estimate);
         let light_6h = runway_light(false, 98, false, &fc_6h);
@@ -5138,7 +5632,8 @@ mod tests {
         let json_eq = format!(
             r#"{{"week":{{"remaining_percent":98,"consumed_percent":2.0,"consumed_range":[1.5,2.5],"reset_epoch":{reset_epoch},"observed_epoch":{obs_eq},"source":"session_log"}}}}"#
         );
-        let fc_eq = codex_from_json(&json_eq).codex_pacing_forecast_at(obs_eq, (2027, 1, 20), (16, 12));
+        let fc_eq =
+            codex_from_json(&json_eq).codex_pacing_forecast_at(obs_eq, (2027, 1, 20), (16, 12));
         assert_eq!(fc_eq.week_state, WeekForecastState::EstimateNeutral);
     }
 
@@ -5152,10 +5647,22 @@ mod tests {
         );
         let fc = codex_from_json(&json).codex_pacing_forecast_at(obs_12h, (2027, 1, 20), (24, 0));
         assert!((fc.runway_days.unwrap() - 24.5).abs() < 0.05);
-        assert_eq!(fc.week_runway_text(Language::German), "Reicht ~24.5 Tage (14.02)");
-        assert_eq!(fc.week_runway_text(Language::English), "Lasts ~24.5 days (14.02)");
-        assert_eq!(fc.week_pace_text(Language::German), "Pace: ~0.28x · ~+18d Reserve");
-        assert_eq!(fc.week_pace_text(Language::English), "Pace: ~0.28x · ~+18d reserve");
+        assert_eq!(
+            fc.week_runway_text(Language::German),
+            "Reicht ~24.5 Tage (14.02)"
+        );
+        assert_eq!(
+            fc.week_runway_text(Language::English),
+            "Lasts ~24.5 days (14.02)"
+        );
+        assert_eq!(
+            fc.week_pace_text(Language::German),
+            "Pace: ~0.28x · ~+18d Reserve"
+        );
+        assert_eq!(
+            fc.week_pace_text(Language::English),
+            "Pace: ~0.28x · ~+18d reserve"
+        );
 
         // Boundary: exactly 30.0 days reserve stays 30d; >30.0 days uses >30 Tage/days
         let mut fc_30 = fc.clone();
@@ -5164,13 +5671,25 @@ mod tests {
         fc_30.remaining_days = 5.0;
         fc_30.runway_days = Some(35.0);
         fc_30.projected_week_reserve = Some(30.0);
-        assert_eq!(fc_30.week_pace_text(Language::German), "Pace: 0.28x · +30d Reserve");
-        assert_eq!(fc_30.week_pace_text(Language::English), "Pace: 0.28x · +30d reserve");
+        assert_eq!(
+            fc_30.week_pace_text(Language::German),
+            "Pace: 0.28x · +30d Reserve"
+        );
+        assert_eq!(
+            fc_30.week_pace_text(Language::English),
+            "Pace: 0.28x · +30d reserve"
+        );
 
         fc_30.runway_days = Some(35.01);
         fc_30.projected_week_reserve = Some(30.01);
-        assert_eq!(fc_30.week_pace_text(Language::German), "Pace: 0.28x · +>30 Tage Reserve");
-        assert_eq!(fc_30.week_pace_text(Language::English), "Pace: 0.28x · +>30 days reserve");
+        assert_eq!(
+            fc_30.week_pace_text(Language::German),
+            "Pace: 0.28x · +>30 Tage Reserve"
+        );
+        assert_eq!(
+            fc_30.week_pace_text(Language::English),
+            "Pace: 0.28x · +>30 days reserve"
+        );
     }
 
     #[test]
@@ -5210,8 +5729,12 @@ mod tests {
 
         // 4. Subsequent reset without new fetch -> old forecast AND provider throttle expire
         assert!(!codex_conf.provider_is_throttled_at(reset_epoch + 1));
-        let fc_expired = codex_conf.codex_pacing_forecast_at(reset_epoch + 1, (2027, 1, 27), (12, 0));
-        assert_eq!(fc_expired.week_state, WeekForecastState::Pending(WeekPendingReason::InvalidOrMissing));
+        let fc_expired =
+            codex_conf.codex_pacing_forecast_at(reset_epoch + 1, (2027, 1, 27), (12, 0));
+        assert_eq!(
+            fc_expired.week_state,
+            WeekForecastState::Pending(WeekPendingReason::InvalidOrMissing)
+        );
         assert_ne!(fc_expired.health, PacingHealth::Throttled);
         assert_eq!(fc_expired.pace_ratio, None);
         assert_eq!(fc_expired.runway_days, None);
@@ -5227,25 +5750,40 @@ mod tests {
         let zero_json = format!(
             r#"{{"week":{{"remaining_percent":100,"consumed_percent":0.0,"reset_epoch":{reset_epoch},"observed_epoch":{obs_2d},"source":"app_server"}}}}"#
         );
-        let fc_zero = codex_from_json(&zero_json).codex_pacing_forecast_at(obs_2d, (2027, 1, 20), (12, 0));
-        assert_eq!(fc_zero.week_state, WeekForecastState::Pending(WeekPendingReason::ZeroUsage));
+        let fc_zero =
+            codex_from_json(&zero_json).codex_pacing_forecast_at(obs_2d, (2027, 1, 20), (12, 0));
+        assert_eq!(
+            fc_zero.week_state,
+            WeekForecastState::Pending(WeekPendingReason::ZeroUsage)
+        );
         assert_eq!(fc_zero.pace_ratio, None);
         assert_eq!(fc_zero.runway_days, None);
-        assert_eq!(fc_zero.week_runway_text(Language::German), "Reichweite offen");
+        assert_eq!(
+            fc_zero.week_runway_text(Language::German),
+            "Reichweite offen"
+        );
 
         // Invalid window (observed before window start)
         let invalid_json = format!(
             r#"{{"week":{{"remaining_percent":90,"consumed_percent":10.0,"reset_epoch":{reset_epoch},"observed_epoch":{},"source":"session_log"}}}}"#,
             window_start - 60
         );
-        let fc_invalid = codex_from_json(&invalid_json).codex_pacing_forecast_at(obs_2d, (2027, 1, 20), (12, 0));
-        assert_eq!(fc_invalid.week_state, WeekForecastState::Pending(WeekPendingReason::InvalidOrMissing));
+        let fc_invalid =
+            codex_from_json(&invalid_json).codex_pacing_forecast_at(obs_2d, (2027, 1, 20), (12, 0));
+        assert_eq!(
+            fc_invalid.week_state,
+            WeekForecastState::Pending(WeekPendingReason::InvalidOrMissing)
+        );
         assert_eq!(fc_invalid.pace_ratio, None);
         assert_eq!(fc_invalid.runway_days, None);
 
         // Missing telemetry
-        let fc_missing = codex_from_json("null").codex_pacing_forecast_at(obs_2d, (2027, 1, 20), (12, 0));
-        assert_eq!(fc_missing.week_state, WeekForecastState::Pending(WeekPendingReason::InvalidOrMissing));
+        let fc_missing =
+            codex_from_json("null").codex_pacing_forecast_at(obs_2d, (2027, 1, 20), (12, 0));
+        assert_eq!(
+            fc_missing.week_state,
+            WeekForecastState::Pending(WeekPendingReason::InvalidOrMissing)
+        );
         assert_eq!(fc_missing.pace_ratio, None);
     }
 
@@ -5259,28 +5797,43 @@ mod tests {
         let app_json = format!(
             r#"{{"week":{{"remaining_percent":90,"consumed_percent":10.0,"reset_epoch":{reset_epoch},"observed_epoch":{obs_30m},"source":"app_server"}}}}"#
         );
-        let fc_app = codex_from_json(&app_json).codex_pacing_forecast_at(obs_30m, (2027, 1, 20), (12, 30));
+        let fc_app =
+            codex_from_json(&app_json).codex_pacing_forecast_at(obs_30m, (2027, 1, 20), (12, 30));
         assert!((fc_app.pace_ratio.unwrap() - 33.6).abs() < 0.05);
         assert_eq!(fc_app.week_state, WeekForecastState::EstimateNeutral);
-        assert_eq!(runway_light(false, 90, false, &fc_app).color, RunwayColor::Gray);
+        assert_eq!(
+            runway_light(false, 90, false, &fc_app).color,
+            RunwayColor::Gray
+        );
 
         // Single SessionLog without proven interval -> nominal 33.60x estimate, neutral light
         let log_json = format!(
             r#"{{"week":{{"remaining_percent":90,"consumed_percent":10.0,"reset_epoch":{reset_epoch},"observed_epoch":{obs_30m},"source":"session_log"}}}}"#
         );
-        let fc_log = codex_from_json(&log_json).codex_pacing_forecast_at(obs_30m, (2027, 1, 20), (12, 30));
+        let fc_log =
+            codex_from_json(&log_json).codex_pacing_forecast_at(obs_30m, (2027, 1, 20), (12, 30));
         assert!((fc_log.pace_ratio.unwrap() - 33.6).abs() < 0.05);
         assert_eq!(fc_log.week_state, WeekForecastState::EstimateNeutral);
-        assert_eq!(runway_light(false, 90, false, &fc_log).color, RunwayColor::Gray);
+        assert_eq!(
+            runway_light(false, 90, false, &fc_log).color,
+            RunwayColor::Gray
+        );
 
         // Proven interval [9.5, 10.5] -> proven deficit, Red light
         let proven_json = format!(
             r#"{{"week":{{"remaining_percent":90,"consumed_percent":10.0,"consumed_range":[9.5,10.5],"reset_epoch":{reset_epoch},"observed_epoch":{obs_30m},"source":"session_log"}}}}"#
         );
-        let fc_proven = codex_from_json(&proven_json).codex_pacing_forecast_at(obs_30m, (2027, 1, 20), (12, 30));
+        let fc_proven = codex_from_json(&proven_json).codex_pacing_forecast_at(
+            obs_30m,
+            (2027, 1, 20),
+            (12, 30),
+        );
         assert!((fc_proven.pace_ratio.unwrap() - 33.6).abs() < 0.05);
         assert_eq!(fc_proven.week_state, WeekForecastState::ProvenDeficit);
-        assert_eq!(runway_light(false, 90, false, &fc_proven).color, RunwayColor::Red);
+        assert_eq!(
+            runway_light(false, 90, false, &fc_proven).color,
+            RunwayColor::Red
+        );
     }
 
     #[test]
@@ -5293,8 +5846,12 @@ mod tests {
         let old_json = format!(
             r#"{{"week":{{"remaining_percent":98,"consumed_percent":2.0,"reset_epoch":{reset_epoch},"observed_epoch":{obs_59m},"source":"session_log"}}}}"#
         );
-        let fc_redraw = codex_from_json(&old_json).codex_pacing_forecast_at(now_65m, (2027, 1, 20), (13, 5));
-        assert_eq!(fc_redraw.week_state, WeekForecastState::Pending(WeekPendingReason::EarlyWindowAge));
+        let fc_redraw =
+            codex_from_json(&old_json).codex_pacing_forecast_at(now_65m, (2027, 1, 20), (13, 5));
+        assert_eq!(
+            fc_redraw.week_state,
+            WeekForecastState::Pending(WeekPendingReason::EarlyWindowAge)
+        );
         assert_eq!(fc_redraw.pace_ratio, None);
 
         // New observation at 12h with 1% consumed -> enters forecast!
@@ -5302,7 +5859,8 @@ mod tests {
         let new_json = format!(
             r#"{{"week":{{"remaining_percent":99,"consumed_percent":1.0,"reset_epoch":{reset_epoch},"observed_epoch":{obs_12h},"source":"app_server"}}}}"#
         );
-        let fc_12h = codex_from_json(&new_json).codex_pacing_forecast_at(obs_12h, (2027, 1, 20), (24, 0));
+        let fc_12h =
+            codex_from_json(&new_json).codex_pacing_forecast_at(obs_12h, (2027, 1, 20), (24, 0));
         assert_eq!(fc_12h.week_state, WeekForecastState::EstimateNeutral);
         assert!(fc_12h.pace_ratio.is_some());
         assert!(fc_12h.runway_days.is_some());
@@ -5379,11 +5937,17 @@ mod tests {
         assert!((fc.runway_days.unwrap() - 24.25).abs() < 0.02);
         assert!((fc.remaining_days - 6.25).abs() < 0.02);
         assert_eq!(fc.delta_days, Some(18));
-        assert_eq!(fc.week_pace_text(Language::German), "Pace: ~0.28x · ~+18d Reserve");
+        assert_eq!(
+            fc.week_pace_text(Language::German),
+            "Pace: ~0.28x · ~+18d Reserve"
+        );
 
         // Future observation (`observed_epoch > now_epoch`) must be rejected
         let fc_future = codex.codex_pacing_forecast_at(obs_12h - 60, (2027, 1, 20), (11, 59));
-        assert_eq!(fc_future.week_state, WeekForecastState::Pending(WeekPendingReason::InvalidOrMissing));
+        assert_eq!(
+            fc_future.week_state,
+            WeekForecastState::Pending(WeekPendingReason::InvalidOrMissing)
+        );
         assert_eq!(fc_future.pace_ratio, None);
         assert_eq!(fc_future.runway_days, None);
     }
@@ -5494,10 +6058,17 @@ mod track56_pool_pacing_tests {
     const NOW: i64 = 1_795_000_000;
     const DAY: f32 = 86_400.0;
 
-    fn member(remaining: f32, burn: f32, days_to_reset: f32, label: &str, active: bool) -> PoolMember {
+    fn member(
+        remaining: f32,
+        burn: f32,
+        days_to_reset: f32,
+        label: &str,
+        active: bool,
+    ) -> PoolMember {
         PoolMember {
             remaining_pct: remaining,
             burn_pct_per_day: burn,
+            cycle_elapsed_days: None,
             reset_epoch: Some(NOW + (days_to_reset * DAY) as i64),
             label: Some(label.to_string()),
             is_active: active,
@@ -5508,7 +6079,13 @@ mod track56_pool_pacing_tests {
     /// Live-Szenario: `leipzig` aktiv mit 45 % und Wochen-Reset in 5,7 Tagen, `privat` Standby mit 100 % und Reset in 6,7 Tagen.
     fn live_members(active_remaining: f32, active_runway_days: f32) -> Vec<PoolMember> {
         vec![
-            member(active_remaining, active_remaining / active_runway_days, 5.7, "leipzig", true),
+            member(
+                active_remaining,
+                active_remaining / active_runway_days,
+                5.7,
+                "leipzig",
+                true,
+            ),
             member(100.0, 0.0, 6.7, "privat", false),
         ]
     }
@@ -5516,10 +6093,22 @@ mod track56_pool_pacing_tests {
     #[test]
     fn live_scenario_is_covered_until_the_earliest_pool_reset() {
         let reach = pool_reach_from_members(&live_members(45.0, 2.6), NOW, None).expect("pool");
-        // (45 + 100 - 15) Prozentpunkte bei 45/2.6 pro Tag: rund 7,5 Tage Reichweite.
-        assert!((reach.runway_days - 7.5).abs() < 0.1, "runway {}", reach.runway_days);
-        assert!((reach.days_to_refill - 5.7).abs() < 0.01, "refill {}", reach.days_to_refill);
-        assert_eq!(reach.refill_epoch, NOW + (5.7 * DAY) as i64, "frühester Reset ist der des aktiven Kontos");
+        // (45 + 100 - 4) Prozentpunkte bei 45/2.6 pro Tag: rund 8,15 Tage Reichweite.
+        assert!(
+            (reach.runway_days - 8.15).abs() < 0.1,
+            "runway {}",
+            reach.runway_days
+        );
+        assert!(
+            (reach.days_to_refill - 5.7).abs() < 0.01,
+            "refill {}",
+            reach.days_to_refill
+        );
+        assert_eq!(
+            reach.refill_epoch,
+            NOW + (5.7 * DAY) as i64,
+            "frühester Reset ist der des aktiven Kontos"
+        );
         assert!(reach.covered);
         assert_eq!(reach.tone(), PoolTone::Covered);
         assert_eq!(reach.active_label.as_deref(), Some("leipzig"));
@@ -5529,21 +6118,33 @@ mod track56_pool_pacing_tests {
     fn standby_texts_show_runway_with_date_and_pace_with_buffer() {
         let reach = pool_reach_from_members(&live_members(45.0, 2.6), NOW, None).expect("pool");
         let runway = reach.runway_text(Language::German);
-        assert!(runway.starts_with("Pool reicht ~7."), "{runway}");
+        assert!(runway.starts_with("Pool reicht ~8."), "{runway}");
         assert!(runway.ends_with(')') && runway.contains('('), "{runway}");
         let pace = reach.pace_text(Language::German);
-        assert!(pace.starts_with("Pool-Pace: 0.76x · +"), "{pace}");
+        assert!(pace.starts_with("Pool-Pace: 0.70x · +"), "{pace}");
         assert!(pace.ends_with("Puffer"), "{pace}");
-        assert!(reach.pace_text(Language::English).starts_with("Pool pace: 0.76x · +"));
+        assert!(
+            reach
+                .pace_text(Language::English)
+                .starts_with("Pool pace: 0.70x · +")
+        );
     }
 
     #[test]
     fn deficit_when_the_whole_pool_runs_dry_before_the_reset() {
-        // 20 % leipzig, Reichweite 1 Tag: Pool 105 Punkte bei 20 pro Tag = 5,25 Tage, Reset in 5,7 Tagen.
-        let reach = pool_reach_from_members(&live_members(20.0, 1.0), NOW, None).expect("pool");
+        // 15 % leipzig, Reichweite 0,75 Tage (20 %/d): Pool 111 Punkte bei 20 pro Tag = 5,55 Tage < Reset 5,7 Tage.
+        let reach = pool_reach_from_members(&live_members(15.0, 0.75), NOW, None).expect("pool");
         assert!(!reach.covered);
-        assert_eq!(reach.tone(), PoolTone::Tight, "Hälfte der Restzeit getragen, also gelb");
-        assert!(reach.pace_text(Language::German).contains("Lücke"), "{}", reach.pace_text(Language::German));
+        assert_eq!(
+            reach.tone(),
+            PoolTone::Tight,
+            "Hälfte der Restzeit getragen, also gelb"
+        );
+        assert!(
+            reach.pace_text(Language::German).contains("Lücke"),
+            "{}",
+            reach.pace_text(Language::German)
+        );
     }
 
     #[test]
@@ -5570,11 +6171,61 @@ mod track56_pool_pacing_tests {
 
     #[test]
     fn critical_when_the_pool_is_empty_under_the_emergency_reserve() {
-        // 10 % insgesamt: alles liegt unter der 15-%-Notreserve, nutzbar 0 Punkte.
-        let members = vec![member(5.0, 5.0, 5.7, "leipzig", true), member(5.0, 0.0, 6.7, "privat", false)];
+        // 4 % insgesamt: alles liegt unter der 2×2-%-Auto-Switch-Schwelle, nutzbar 0 Punkte.
+        let members = vec![
+            member(2.0, 5.0, 5.7, "leipzig", true),
+            member(2.0, 0.0, 6.7, "privat", false),
+        ];
         let reach = pool_reach_from_members(&members, NOW, None).expect("pool");
         assert_eq!(reach.runway_days, 0.0);
         assert_eq!(reach.tone(), PoolTone::Critical);
+    }
+
+    #[test]
+    fn serial_burn_and_rolling_24h_prevent_post_switch_double_counting_and_burst_hangover() {
+        // Nach Kontowechsel: business bei 2 % (98 % in 2d = 49 %/d), leipzig aktiv bei 70 % (30 % in 1d = 30 %/d), privat 100 %.
+        // Parallele Summe wäre 79 %/d; serielle Flottenrate ist (98 + 30) / max(2.0, 1.0) = 64 %/d.
+        let mut drained_prev = member(2.0, 49.0, 5.0, "business", false);
+        drained_prev.cycle_elapsed_days = Some(2.0);
+        let mut active_curr = member(70.0, 30.0, 6.0, "leipzig", true);
+        active_curr.cycle_elapsed_days = Some(1.0);
+        let fresh_spare = member(100.0, 0.0, 7.0, "privat", false);
+        let trio = [drained_prev, active_curr, fresh_spare];
+
+        let cycle_reach = pool_reach_from_members(&trio, NOW, None).expect("pool");
+        // Nutzbar: (2 + 70 + 100) - 6 = 166 Punkte; 166 / 64 = 2.59375 Tage.
+        assert!(
+            (cycle_reach.runway_days - (166.0 / 64.0)).abs() < 0.02,
+            "runway={}",
+            cycle_reach.runway_days
+        );
+
+        // Mit vollem 24h-Gleitfenster (ruhige 20 % in den letzten 24h nach gestrigem Burst):
+        // Reichweite springt auf 166 / 20 = 8,3 Tage (> 5,0 Tage bis Refill -> Covered!).
+        let calm_reach =
+            pool_reach_with_rolling_24h(&trio, NOW, None, Some((20.0, 86_400))).expect("pool");
+        assert!(
+            (calm_reach.runway_days - 8.3).abs() < 0.05,
+            "calm runway={}",
+            calm_reach.runway_days
+        );
+        assert!(calm_reach.covered);
+        assert_eq!(calm_reach.tone(), PoolTone::Covered);
+
+        // Komplett leergelaufenes Konto (0 %, burn_pct_per_day == 0.0) zählt trotzdem mit vollen 100 Punkten Verbrauch:
+        // (100 + 40) / 2.0 = 70 %/d; nutzbar (0 + 60 + 100 - 6) = 154 -> 154 / 70 = 2.2 Tage.
+        let mut zero_prev = member(0.0, 0.0, 5.0, "business", false);
+        zero_prev.cycle_elapsed_days = Some(2.0);
+        let mut active_60 = member(60.0, 20.0, 5.0, "leipzig", true);
+        active_60.cycle_elapsed_days = Some(2.0);
+        let spare_100 = member(100.0, 0.0, 7.0, "privat", false);
+        let zero_reach =
+            pool_reach_from_members(&[zero_prev, active_60, spare_100], NOW, None).expect("pool");
+        assert!(
+            (zero_reach.runway_days - 2.2).abs() < 0.05,
+            "zero_reach={}",
+            zero_reach.runway_days
+        );
     }
 
     #[test]
@@ -5584,7 +6235,10 @@ mod track56_pool_pacing_tests {
 
     #[test]
     fn zero_burn_means_the_pool_outlasts_thirty_days() {
-        let members = vec![member(45.0, 0.0, 5.7, "leipzig", true), member(100.0, 0.0, 6.7, "privat", false)];
+        let members = vec![
+            member(45.0, 0.0, 5.7, "leipzig", true),
+            member(100.0, 0.0, 6.7, "privat", false),
+        ];
         let reach = pool_reach_from_members(&members, NOW, None).expect("pool");
         assert!(!reach.runway_days.is_finite());
         assert_eq!(reach.runway_text(Language::German), "Pool reicht >30 Tage");
@@ -5595,8 +6249,14 @@ mod track56_pool_pacing_tests {
     #[test]
     fn standby_hint_names_the_active_account_at_five_hour_exhaustion() {
         let reach = pool_reach_from_members(&live_members(45.0, 2.6), NOW, None).expect("pool");
-        assert_eq!(reach.standby_hint_text(Language::German), "Standby · ab 0% leipzig");
-        assert_eq!(reach.standby_hint_text(Language::English), "Standby · at 0% leipzig");
+        assert_eq!(
+            reach.standby_hint_text(Language::German),
+            "Standby · ab 0% leipzig"
+        );
+        assert_eq!(
+            reach.standby_hint_text(Language::English),
+            "Standby · at 0% leipzig"
+        );
     }
 
     #[test]
@@ -5657,17 +6317,26 @@ mod track56_pool_pacing_tests {
     }
 
     #[test]
-    fn snapshot_ingestion_attaches_the_pool_to_every_healthy_account_and_the_refill_to_the_active_one() {
+    fn snapshot_ingestion_attaches_the_pool_to_every_healthy_account_and_the_refill_to_the_active_one()
+     {
         let json = r#"{"version":1,"active_account":"acc2","pooled_count":2,"pool_next_refill_epoch":null,"accounts":[
           {"id":"acc1","label":"privat","email":null,"is_active":false,"five_hour_pct":100,"week_pct":100,"week_reset":"2099-11-29T09:48:00Z","auth_state":"ok","auth_error":null},
           {"id":"acc2","label":"leipzig","email":null,"is_active":true,"five_hour_pct":80,"week_pct":45,"week_reset":"2099-11-28T09:48:00Z","auth_state":"ok","auth_error":null}
         ]}"#;
         let mut snapshot = QuotaSnapshot::measured_baseline();
         update_snapshot_with_agy_json(&mut snapshot, json);
-        let standby = snapshot.get_card(ProviderId::Agy, Some("acc1")).expect("privat");
-        let active = snapshot.get_card(ProviderId::Agy, Some("acc2")).expect("leipzig");
+        let standby = snapshot
+            .get_card(ProviderId::Agy, Some("acc1"))
+            .expect("privat");
+        let active = snapshot
+            .get_card(ProviderId::Agy, Some("acc2"))
+            .expect("leipzig");
         let reach = standby.pool_reach.as_ref().expect("Standby trägt den Pool");
-        assert_eq!(active.pool_reach.as_ref(), Some(reach), "beide Karten sehen denselben Pool");
+        assert_eq!(
+            active.pool_reach.as_ref(),
+            Some(reach),
+            "beide Karten sehen denselben Pool"
+        );
         assert_eq!(reach.active_label.as_deref(), Some("leipzig"));
         assert_eq!(active.pool_next_refill_epoch, Some(reach.refill_epoch));
         assert_eq!(standby.pool_next_refill_epoch, None);
@@ -5681,8 +6350,20 @@ mod track56_pool_pacing_tests {
         ]}"#;
         let mut snapshot = QuotaSnapshot::measured_baseline();
         update_snapshot_with_agy_json(&mut snapshot, json);
-        assert!(snapshot.get_card(ProviderId::Agy, Some("acc1")).expect("privat").pool_reach.is_none());
-        assert!(snapshot.get_card(ProviderId::Agy, Some("acc2")).expect("leipzig").pool_reach.is_none());
+        assert!(
+            snapshot
+                .get_card(ProviderId::Agy, Some("acc1"))
+                .expect("privat")
+                .pool_reach
+                .is_none()
+        );
+        assert!(
+            snapshot
+                .get_card(ProviderId::Agy, Some("acc2"))
+                .expect("leipzig")
+                .pool_reach
+                .is_none()
+        );
     }
 
     #[test]
@@ -5700,14 +6381,26 @@ mod track56_pool_pacing_tests {
         );
         let mut snapshot = QuotaSnapshot::measured_baseline();
         update_snapshot_with_agy_json(&mut snapshot, &json);
-        let active = snapshot.get_card(ProviderId::Agy, Some("acc2")).expect("leipzig");
+        let active = snapshot
+            .get_card(ProviderId::Agy, Some("acc2"))
+            .expect("leipzig");
         let burn = active.pool_burn_pct_per_day();
-        assert!(burn > 0.0, "Burnrate beim Übernehmen ist {burn}, der Pool wäre fälschlich unbegrenzt");
+        assert!(
+            burn > 0.0,
+            "Burnrate beim Übernehmen ist {burn}, der Pool wäre fälschlich unbegrenzt"
+        );
         let reach = active.pool_reach.as_ref().expect("pool");
-        assert!(reach.runway_days.is_finite(), "runway {}", reach.runway_days);
+        assert!(
+            reach.runway_days.is_finite(),
+            "runway {}",
+            reach.runway_days
+        );
         assert_eq!(reach.member_count, 2);
         assert_eq!(reach.combined_pct, 73);
-        assert_eq!(reach.title_text(Language::German), "Gruppen-Limit (2 Konten)");
+        assert_eq!(
+            reach.title_text(Language::German),
+            "Gruppen-Limit (2 Konten)"
+        );
         assert_eq!(reach.title_text(Language::English), "Pool Limit (2 accts)");
     }
 
@@ -5733,8 +6426,13 @@ mod track56_pool_pacing_tests {
         let mut snapshot = QuotaSnapshot::measured_baseline();
         update_snapshot_with_agy_json(&mut snapshot, &healthy);
         update_snapshot_with_agy_json(&mut snapshot, &flaky);
-        let active = snapshot.get_card(ProviderId::Agy, Some("acc1")).expect("privat");
-        let reach = active.pool_reach.as_ref().expect("pool_reach must survive transient unavailable");
+        let active = snapshot
+            .get_card(ProviderId::Agy, Some("acc1"))
+            .expect("privat");
+        let reach = active
+            .pool_reach
+            .as_ref()
+            .expect("pool_reach must survive transient unavailable");
         assert_eq!(reach.member_count, 2);
         assert_eq!(reach.combined_pct, 91);
     }
@@ -5752,7 +6450,12 @@ mod track56_pool_pacing_tests {
         let d = doy - (153 * mp + 2) / 5 + 1;
         let m = if mp < 10 { mp + 3 } else { mp - 9 };
         let y = yoe + era * 400 + i64::from(m <= 2);
-        format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, (secs % 3600) / 60, secs % 60)
+        format!(
+            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        )
     }
 
     fn tight_forecast_for_test() -> PacingForecast {
@@ -5812,9 +6515,18 @@ mod track56_pool_pacing_tests {
     fn covered_pool_damps_only_the_active_weekly_alarm() {
         let covered = reach_for_visible_card_test(true);
         assert!(pool_damps_alarm(Some(&covered), true, false, false));
-        assert!(!pool_damps_alarm(Some(&covered), true, false, true), "gedrosselt bleibt Alarm");
-        assert!(!pool_damps_alarm(Some(&covered), true, true, false), "5-h-Zeile wird nicht gedämpft");
-        assert!(!pool_damps_alarm(Some(&covered), false, false, false), "Standby wird nicht gedämpft");
+        assert!(
+            !pool_damps_alarm(Some(&covered), true, false, true),
+            "gedrosselt bleibt Alarm"
+        );
+        assert!(
+            !pool_damps_alarm(Some(&covered), true, true, false),
+            "5-h-Zeile wird nicht gedämpft"
+        );
+        assert!(
+            !pool_damps_alarm(Some(&covered), false, false, false),
+            "Standby wird nicht gedämpft"
+        );
     }
 
     #[test]
@@ -5827,16 +6539,27 @@ mod track56_pool_pacing_tests {
     #[test]
     fn day_one_pool_uses_estimate_tone_without_claiming_covered_and_damps_active_red() {
         // Heutiges Szenario (Option 1b): 17 % in ~5,5 h am Tag 1 (privat 83 %), Reserve 99 %.
-        // Tagesboden max(elapsed, 1.0) ergibt 17 %/d -> Pool-Runway (83 + 99 - 15) / 17 = 9,82 d.
+        // Tagesboden max(elapsed, 1.0) ergibt 17 %/d -> Pool-Runway (83 + 99 - 4) / 17 = 10,47 d.
         let mut active = member(83.0, 17.0, 6.77, "privat", true);
         active.is_estimate = true;
         let reserve = member(99.0, 0.0, 6.98, "leipzig", false);
         let reach = pool_reach_from_members(&[active, reserve], NOW, None).expect("pool");
         assert!(reach.is_estimate);
-        assert!(!reach.covered, "am Tag 1 keine vorschnelle grüne Abdeckungs-Zusage");
+        assert!(
+            !reach.covered,
+            "am Tag 1 keine vorschnelle grüne Abdeckungs-Zusage"
+        );
         assert_eq!(reach.tone(), PoolTone::Estimate);
-        assert!(reach.runway_days > 9.0 && reach.runway_days < 10.5, "runway={}", reach.runway_days);
-        assert!(reach.pace_text(Language::German).starts_with("Pool-Pace: ~"));
+        assert!(
+            reach.runway_days > 9.0 && reach.runway_days < 11.0,
+            "runway={}",
+            reach.runway_days
+        );
+        assert!(
+            reach
+                .pace_text(Language::German)
+                .starts_with("Pool-Pace: ~")
+        );
         assert!(!reach.pace_text(Language::German).contains("Puffer"));
         assert!(pool_damps_alarm(Some(&reach), true, false, false));
     }
@@ -5886,28 +6609,66 @@ mod track56_pool_pacing_tests {
         let mut snapshot = QuotaSnapshot::measured_baseline();
         apply_codex_fetch_output(
             &mut snapshot,
-            Some(r#"{"week":{"remaining_percent":28,"consumed_percent":72.0,"reset_epoch":4102444800,"observed_epoch":1795700000,"source":"app_server","window_minutes":10080}}"#),
+            Some(
+                r#"{"week":{"remaining_percent":28,"consumed_percent":72.0,"reset_epoch":4102444800,"observed_epoch":1795700000,"source":"app_server","window_minutes":10080}}"#,
+            ),
         );
         apply_claude_fetch_output(
             &mut snapshot,
             Some(r#"{"week":{"used_percentage":6.0,"resets_at":4102444800}}"#),
         );
-        assert_eq!(snapshot.get_card(ProviderId::Codex, None).unwrap().week_percent, Some(28));
-        assert_eq!(snapshot.get_card(ProviderId::Claude, None).unwrap().week_percent, Some(94));
+        assert_eq!(
+            snapshot
+                .get_card(ProviderId::Codex, None)
+                .unwrap()
+                .week_percent,
+            Some(28)
+        );
+        assert_eq!(
+            snapshot
+                .get_card(ProviderId::Claude, None)
+                .unwrap()
+                .week_percent,
+            Some(94)
+        );
 
         // Transient wsl.exe failure (None) or empty stdout must NOT flash "Keine aktuellen Daten".
         apply_codex_fetch_output(&mut snapshot, None);
         apply_codex_fetch_output(&mut snapshot, Some("   "));
         apply_claude_fetch_output(&mut snapshot, None);
         apply_claude_fetch_output(&mut snapshot, Some(""));
-        assert_eq!(snapshot.get_card(ProviderId::Codex, None).unwrap().week_percent, Some(28));
-        assert_eq!(snapshot.get_card(ProviderId::Claude, None).unwrap().week_percent, Some(94));
+        assert_eq!(
+            snapshot
+                .get_card(ProviderId::Codex, None)
+                .unwrap()
+                .week_percent,
+            Some(28)
+        );
+        assert_eq!(
+            snapshot
+                .get_card(ProviderId::Claude, None)
+                .unwrap()
+                .week_percent,
+            Some(94)
+        );
 
         // Explicit "null" from a healthy fetcher still clears expired/absent data honestly.
         apply_codex_fetch_output(&mut snapshot, Some("null"));
         apply_claude_fetch_output(&mut snapshot, Some("null"));
-        assert_eq!(snapshot.get_card(ProviderId::Codex, None).unwrap().week_percent, None);
-        assert_eq!(snapshot.get_card(ProviderId::Claude, None).unwrap().week_percent, None);
+        assert_eq!(
+            snapshot
+                .get_card(ProviderId::Codex, None)
+                .unwrap()
+                .week_percent,
+            None
+        );
+        assert_eq!(
+            snapshot
+                .get_card(ProviderId::Claude, None)
+                .unwrap()
+                .week_percent,
+            None
+        );
     }
 
     #[test]
@@ -5919,12 +6680,24 @@ mod track56_pool_pacing_tests {
         // Exhausted Claude window retained before reset, then cleared once time advances past reset.
         apply_claude_fetch_output(
             &mut snapshot,
-            Some(&format!(r#"{{"week":{{"used_percentage":100.0,"resets_at":{future_reset}}}}}"#)),
+            Some(&format!(
+                r#"{{"week":{{"used_percentage":100.0,"resets_at":{future_reset}}}}}"#
+            )),
         );
-        assert!(snapshot.get_card(ProviderId::Claude, None).unwrap().is_throttled);
+        assert!(
+            snapshot
+                .get_card(ProviderId::Claude, None)
+                .unwrap()
+                .is_throttled
+        );
         assert!(snapshot.has_throttle);
         expire_retained_claude_at(&mut snapshot, future_reset - 10);
-        assert!(snapshot.get_card(ProviderId::Claude, None).unwrap().is_throttled);
+        assert!(
+            snapshot
+                .get_card(ProviderId::Claude, None)
+                .unwrap()
+                .is_throttled
+        );
         expire_retained_claude_at(&mut snapshot, future_reset + 1);
         let claude = snapshot.get_card(ProviderId::Claude, None).unwrap();
         assert_eq!(claude.week_percent, None);
@@ -5946,7 +6719,12 @@ mod track56_pool_pacing_tests {
             .unwrap()
             .week_reset_epoch = Some(now - 60);
         apply_codex_fetch_output(&mut snapshot, None);
-        assert!(!snapshot.get_card(ProviderId::Codex, None).unwrap().is_throttled);
+        assert!(
+            !snapshot
+                .get_card(ProviderId::Codex, None)
+                .unwrap()
+                .is_throttled
+        );
         assert!(!snapshot.has_throttle);
     }
 
@@ -5965,10 +6743,38 @@ mod track56_pool_pacing_tests {
         );
         let mut snapshot = QuotaSnapshot::measured_baseline();
         update_snapshot_with_agy_json(&mut snapshot, &json);
-        let active = snapshot.get_card(ProviderId::Agy, Some("acc1")).expect("privat");
+        let active = snapshot
+            .get_card(ProviderId::Agy, Some("acc1"))
+            .expect("privat");
         let reach = active.pool_reach.as_ref().expect("pool");
         assert!(reach.is_estimate);
-        assert!(!reach.covered, "fehlende Burn-Historie darf kein bestätigtes Grün liefern");
+        assert!(
+            !reach.covered,
+            "fehlende Burn-Historie darf kein bestätigtes Grün liefern"
+        );
         assert_eq!(reach.tone(), PoolTone::Estimate);
+    }
+
+    #[test]
+    fn drained_pool_at_reserve_floor_with_zero_burn_reports_zero_runway() {
+        let now = current_utc_epoch();
+        let reset_in = |days: f32| iso_for_test(now + (days * 86_400.0) as i64);
+        let json = format!(
+            r#"{{"version":1,"active_account":"acc1","pooled_count":2,"pool_next_refill_epoch":null,"pool_rolling_24h":{{"consumed_pct":0.0,"span_seconds":86400}},"accounts":[
+              {{"id":"acc2","label":"leipzig","email":null,"is_active":false,"five_hour_pct":2,"week_pct":2,"week_reset":"{}","auth_state":"ok","auth_error":null}},
+              {{"id":"acc1","label":"privat","email":null,"is_active":true,"five_hour_pct":2,"week_pct":2,"week_reset":"{}","auth_state":"ok","auth_error":null}}
+            ]}}"#,
+            reset_in(2.0),
+            reset_in(3.0),
+        );
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        update_snapshot_with_agy_json(&mut snapshot, &json);
+        let active = snapshot
+            .get_card(ProviderId::Agy, Some("acc1"))
+            .expect("privat");
+        let reach = active.pool_reach.as_ref().expect("pool");
+        assert_eq!(reach.runway_days, 0.0);
+        assert!(!reach.covered);
+        assert_eq!(reach.tone(), PoolTone::Critical);
     }
 }

@@ -39,7 +39,8 @@ def test_registry_mode_emits_the_rust_contract_with_only_active_slots(env, capsy
 
     doc = run_fetch(capsys)
 
-    assert set(doc) == {"version", "active_account", "pooled_count", "pool_next_refill_epoch", "accounts"}
+    assert set(doc) == {"version", "active_account", "pooled_count", "pool_next_refill_epoch", "pool_rolling_24h", "accounts"}
+    assert doc["pool_rolling_24h"] == {"consumed_pct": 0.0, "span_seconds": 0}
     assert doc["version"] == 1
     assert doc["active_account"] == "acc2"
     assert doc["pooled_count"] == 2
@@ -226,3 +227,27 @@ def test_a_snapshot_marked_as_superseded_is_discarded(env, capsys, monkeypatch):
 
     assert fetch.main() == 0
     assert capsys.readouterr().out.strip() == "null"
+
+
+def test_pool_burn_24h_handles_switches_resets_interpolation_and_jitter():
+    import llm_account as la
+
+    now = 1_800_000_000.0
+    r_old = "2026-12-03T10:00:00Z"
+    r_new = "2026-12-10T10:00:00Z"
+    samples = [
+        # 30h ago (6h before 24h cutoff) -> 18h ago: acc1 drops 80 -> 68 (12pp over 12h => half=6pp inside 24h window)
+        {"ts": now - 30 * 3600, "slots": {"acc1": {"w": 80.0, "r": r_old}, "acc2": {"w": 100.0, "r": r_old}}},
+        {"ts": now - 18 * 3600, "slots": {"acc1": {"w": 68.0, "r": r_old}, "acc2": {"w": 100.0, "r": r_old}}},
+        # 12h ago: +10pp upward API correction on acc1 (68 -> 78, same reset!) => 0 phantom burn, baseline becomes 78; acc2 burns 10pp (100 -> 90)
+        {"ts": now - 12 * 3600, "slots": {"acc1": {"w": 78.0, "r": r_old}, "acc2": {"w": 90.0, "r": r_old}}},
+        # 9h ago: acc1 drops 2pp from corrected 78 -> 76 => +2pp real burn
+        {"ts": now - 9 * 3600, "slots": {"acc1": {"w": 76.0, "r": r_old}, "acc2": {"w": 90.0, "r": r_old}}},
+        # 6h ago: acc1 resets to 100% (r_new) and burns 5pp (95%); acc2 stays at 90%
+        {"ts": now - 6 * 3600, "slots": {"acc1": {"w": 95.0, "r": r_new}, "acc2": {"w": 90.0, "r": r_old}}},
+        # now: no further burn
+        {"ts": now, "slots": {"acc1": {"w": 95.0, "r": r_new}, "acc2": {"w": 90.0, "r": r_old}}},
+    ]
+    res = la.compute_pool_burn_24h(samples, now)
+    assert res["span_seconds"] == 86_400
+    assert abs(res["consumed_pct"] - 23.0) < 0.05

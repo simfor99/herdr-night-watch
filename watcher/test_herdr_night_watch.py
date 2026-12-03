@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import csv
 import json
+import os
 import tempfile
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
@@ -20,6 +21,10 @@ SPEC = importlib.util.spec_from_file_location("herdr_night_watch", SCRIPT)
 assert SPEC and SPEC.loader
 WATCHER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(WATCHER)
+# Isolate unit tests from live headless agents running on the host machine.
+_EMPTY_PROC_DIR = tempfile.TemporaryDirectory()
+WATCHER.DEFAULT_PROC_ROOT = Path(_EMPTY_PROC_DIR.name)
+os.environ.pop("HERDR_NIGHT_WATCH_PROC_ROOT", None)
 
 
 def agent(pane_id: str, status: str | None) -> dict[str, object]:
@@ -2015,9 +2020,9 @@ class TeamClusterAttentionTests(unittest.TestCase):
         summary = self.summary(agents, workspaces)
         self.assertEqual(summary["attention_done"], 1)
         self.assertEqual(set(summary), {
-            "available", "total", "working", "idle", "done", "blocked", "unknown", "attention_available",
-            "attention_done", "attention_blocked", "attention_total", "suppressed_done", "suppressed_blocked",
-            "suppressed_unknown", "attention_items",
+            "available", "total", "working", "background_working", "idle", "done", "blocked", "unknown",
+            "attention_available", "attention_done", "attention_blocked", "attention_total",
+            "suppressed_done", "suppressed_blocked", "suppressed_unknown", "attention_items",
         })
 
     def test_t11_cyclic_supervisor_reference_terminates(self):
@@ -2030,6 +2035,100 @@ class TeamClusterAttentionTests(unittest.TestCase):
         cluster_root_by_ws = WATCHER._build_workspace_cluster_roots(workspaces)
         self.assertEqual(WATCHER._find_active_working_roots(agents, workspaces, cluster_root_by_ws), {"wFlat"})
         self.assertEqual(self.summary(agents, workspaces)["attention_done"], 1)
+
+
+def _write_fake_proc(
+    proc_root: Path, pid: int, ppid: int, argv: list[str], pane_id: str | None = None
+) -> None:
+    pdir = proc_root / str(pid)
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+    (pdir / "stat").write_text(f"{pid} (proc) S {ppid} 1 1 0 -1 0\n", encoding="utf-8")
+    env = f"PATH=/usr/bin\0HERDR_PANE_ID={pane_id}\0".encode() if pane_id else b"PATH=/usr/bin\0"
+    (pdir / "environ").write_bytes(env)
+
+
+class HeadlessBackgroundAgentTests(unittest.TestCase):
+    def test_counts_deduped_headless_agents_and_skips_working_panes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp)
+            # Wrapper chain: timeout -> claude -p (pane not working) => counts as 1
+            _write_fake_proc(proc_root, 100, 1, ["timeout", "60", "claude", "-p", "hi"], pane_id="w5GX:p2")
+            _write_fake_proc(proc_root, 101, 100, ["claude", "-p", "hi"], pane_id="w5GX:p2")
+            # Already working Herdr pane => deduped (0)
+            _write_fake_proc(proc_root, 200, 1, ["agy", "--model", "x", "-p", "go"], pane_id="w2N0:p1G")
+            # Codex exec with global -c option => counts as 1
+            _write_fake_proc(proc_root, 300, 1, ["codex", "-c", "foo=bar", "exec", "task"], pane_id="w5H6:p7")
+            # Interactive claude (no -p) => ignored (0)
+            _write_fake_proc(proc_root, 400, 1, ["claude", "--model", "opus"], pane_id="w1:p1")
+            # Interactive codex with -p profile (not exec) => ignored (0)
+            _write_fake_proc(proc_root, 500, 1, ["codex", "-p", "myprofile"], pane_id="w1:p2")
+
+            count = WATCHER.count_headless_background_agents({"w2N0:p1G"}, proc_root=proc_root)
+            self.assertEqual(count, 2)
+
+    def test_evaluate_live_agents_stays_active_while_headless_bg_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp)
+            _write_fake_proc(proc_root, 700, 1, ["claude", "-p", "work"], pane_id="w5GX:p2")
+            with (
+                patch.object(WATCHER, "verify_herdr"),
+                patch.object(WATCHER, "list_agents", return_value=[agent("p1", "idle"), agent("p2", "done")]),
+                patch.object(WATCHER, "DEFAULT_PROC_ROOT", proc_root),
+            ):
+                result, statuses = WATCHER.evaluate(LIVE_STATE)
+            self.assertEqual(result, "active")
+            self.assertIn("headless_bg=1", statuses)
+
+    def test_live_agent_summary_adds_background_working_to_total_and_working(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp)
+            _write_fake_proc(proc_root, 800, 1, ["agy", "-p", "audit"], pane_id="w5H6:p7")
+            agents = [_team_agent("wArch:p1", "tArch", "wArch", "working")]
+            with (
+                patch.object(WATCHER, "run_json", return_value=snapshot_payload(agents, tabs=TEAM_TABS,
+                                                                                 workspaces=_team_workspaces(wArch="working"))),
+                patch.object(WATCHER, "DEFAULT_PROC_ROOT", proc_root),
+            ):
+                summary = WATCHER.live_agent_summary()
+            self.assertEqual(summary["working"], 2)
+            self.assertEqual(summary["total"], 2)
+            self.assertEqual(summary["background_working"], 1)
+
+    def test_evaluate_live_agents_refuses_when_proc_root_unreadable(self) -> None:
+        missing_proc = Path("/nonexistent/herdr-night-watch-proc-root")
+        with (
+            patch.object(WATCHER, "verify_herdr"),
+            patch.object(WATCHER, "list_agents", return_value=[agent("p1", "idle")]),
+            patch.object(WATCHER, "DEFAULT_PROC_ROOT", missing_proc),
+        ):
+            result, statuses = WATCHER.evaluate(LIVE_STATE)
+        self.assertEqual(result, "refuse")
+        self.assertIn("headless_bg=proc-unreadable", statuses)
+
+    def test_unreadable_environ_counts_conservatively_instead_of_skipping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp)
+            _write_fake_proc(proc_root, 900, 1, ["codex", "--color", "never", "exec", "job"])
+            with patch.object(WATCHER, "_read_proc_pane_id", side_effect=PermissionError("denied")):
+                count = WATCHER.count_headless_background_agents(set(), proc_root=proc_root, strict=True)
+            self.assertEqual(count, 1)
+
+    def test_exited_wrapper_mid_scan_does_not_suppress_surviving_headless_child(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp)
+            _write_fake_proc(proc_root, 500, 1, ["timeout", "60", "claude", "-p", "hi"])
+            _write_fake_proc(proc_root, 501, 500, ["claude", "-p", "hi"])
+            real_read = WATCHER._read_proc_pane_id
+
+            def wrapper_exits(pid_dir: Path) -> str | None:
+                if pid_dir.name == "500":
+                    raise FileNotFoundError("wrapper exited")
+                return real_read(pid_dir)
+
+            with patch.object(WATCHER, "_read_proc_pane_id", side_effect=wrapper_exits):
+                count = WATCHER.count_headless_background_agents(set(), proc_root=proc_root, strict=True)
+            self.assertEqual(count, 1)
 
 
 if __name__ == "__main__":

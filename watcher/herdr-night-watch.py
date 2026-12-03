@@ -776,6 +776,174 @@ def list_agents() -> list[dict[str, Any]]:
     return agents
 
 
+HEADLESS_AGENT_BINS = frozenset({"claude", "ccglm", "agy", "codex"})
+HEADLESS_PREFIX_WRAPPERS = frozenset({"env", "timeout", "with-memory-bulkhead", "systemd-run"})
+HEADLESS_INTERPRETERS = frozenset({"bash", "sh", "zsh", "node", "python3", "python"})
+HEADLESS_WRAPPER_BINS = HEADLESS_PREFIX_WRAPPERS | HEADLESS_INTERPRETERS
+HEADLESS_WRAPPER_VALUE_OPTIONS = frozenset({
+    "-u", "--unset", "-S", "-C", "--chdir", "-s", "--signal", "-k", "--kill-after",
+    "--role", "--mem", "--memory", "--timeout", "--unit", "--slice", "--property", "-p",
+})
+HEADLESS_CODEX_VALUE_OPTIONS = frozenset({
+    "-c", "--config", "-m", "--model", "-p", "--profile", "-s", "--sandbox",
+    "-a", "--ask-for-approval", "-C", "--cd", "-i", "--image", "--add-dir",
+    "--enable", "--disable", "--color", "--output-schema", "--output-last-message",
+})
+HEADLESS_DURATION_RE = re.compile(r"^\d+(\.\d+)?[smhd]?$")
+HEADLESS_FLAGS = frozenset({"-p", "--print"})
+HEADLESS_PANE_ENV_KEY = "HERDR_PANE_ID"
+HEADLESS_MAX_ANCESTOR_STEPS = 64
+DEFAULT_PROC_ROOT = Path("/proc")
+
+
+def _read_proc_argv(pid_dir: Path) -> list[str]:
+    raw = (pid_dir / "cmdline").read_bytes()
+    if not raw:
+        return []
+    return raw.rstrip(b"\0").decode("utf-8", "replace").split("\0")
+
+
+def _headless_wrapped_program(argv: list[str]) -> int | None:
+    if not argv:
+        return None
+    base = os.path.basename(argv[0])
+    if base not in HEADLESS_WRAPPER_BINS:
+        return 0
+    skip_next = False
+    for idx in range(1, len(argv)):
+        tok = argv[idx]
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--":
+            if base in HEADLESS_PREFIX_WRAPPERS:
+                return idx + 1 if idx + 1 < len(argv) else None
+            continue
+        if tok in HEADLESS_WRAPPER_VALUE_OPTIONS:
+            skip_next = True
+            continue
+        if tok.startswith("-") or "=" in tok or HEADLESS_DURATION_RE.match(tok):
+            continue
+        return idx
+    return None
+
+
+def _headless_codex_subcommand(argv: list[str], idx: int) -> str | None:
+    j = idx + 1
+    while j < len(argv):
+        tok = argv[j]
+        if tok in HEADLESS_CODEX_VALUE_OPTIONS:
+            j += 2
+            continue
+        if tok.startswith("-"):
+            j += 1
+            continue
+        return tok
+    return None
+
+
+def is_headless_agent_argv(argv: list[str]) -> bool:
+    """True when argv invokes a headless agent CLI (claude/ccglm/agy -p|--print, codex exec)."""
+    idx = _headless_wrapped_program(argv)
+    if idx is None:
+        return False
+    program = os.path.basename(argv[idx])
+    if program not in HEADLESS_AGENT_BINS:
+        return False
+    if program == "codex":
+        return _headless_codex_subcommand(argv, idx) == "exec"
+    return any(tok in HEADLESS_FLAGS for tok in argv[idx + 1:])
+
+
+def _read_proc_ppid(pid_dir: Path) -> int | None:
+    try:
+        text = (pid_dir / "stat").read_text(encoding="utf-8", errors="replace")
+        fields = text.rsplit(")", 1)[1].split()
+        return int(fields[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _read_proc_pane_id(pid_dir: Path) -> str | None:
+    raw = (pid_dir / "environ").read_bytes()
+    prefix = HEADLESS_PANE_ENV_KEY.encode() + b"="
+    for item in raw.split(b"\0"):
+        if item.startswith(prefix):
+            return item.split(b"=", 1)[1].decode("utf-8", "replace") or None
+    return None
+
+
+def _has_matched_headless_ancestor(ppid: int | None, matched: dict[int, int | None], root: Path) -> bool:
+    current = ppid
+    for _ in range(HEADLESS_MAX_ANCESTOR_STEPS):
+        if current is None or current <= 1:
+            return False
+        if current in matched:
+            return True
+        current = _read_proc_ppid(root / str(current))
+    return False
+
+
+def count_headless_background_agents(
+    working_pane_ids: set[str], proc_root: Path | None = None, *, strict: bool = False
+) -> int | None:
+    """Count running headless agent processes not already represented by a working Herdr pane.
+
+    Deduplicates wrapper/child process chains (counts only the topmost matching process).
+    When `strict=True` (used by the fail-closed night-watch guard), an unreadable proc root
+    returns `None` so callers refuse completion instead of assuming zero background work.
+    If a matched process's `environ` cannot be read (e.g. PermissionError while still alive),
+    it is counted conservatively instead of silently skipped; only exited processes
+    (FileNotFoundError / ProcessLookupError) are skipped.
+    """
+    env_root = os.environ.get("HERDR_NIGHT_WATCH_PROC_ROOT")
+    root = proc_root if proc_root is not None else (Path(env_root) if env_root else DEFAULT_PROC_ROOT)
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return None if strict else 0
+
+    matched: dict[int, int | None] = {}
+    for pid_dir in entries:
+        if not pid_dir.name.isdigit():
+            continue
+        try:
+            argv = _read_proc_argv(pid_dir)
+        except OSError:
+            continue
+        if is_headless_agent_argv(argv):
+            matched[int(pid_dir.name)] = _read_proc_ppid(pid_dir)
+
+    alive_matched: dict[int, tuple[int | None, str | None]] = {}
+    for pid, ppid in matched.items():
+        try:
+            pane = _read_proc_pane_id(root / str(pid))
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # Process exited between cmdline and environ read.
+        except OSError:
+            pane = None  # Fail-closed: alive headless agent with unreadable environ still counts.
+        alive_matched[pid] = (ppid, pane)
+
+    count = 0
+    for pid, (ppid, pane) in alive_matched.items():
+        if _has_matched_headless_ancestor(ppid, alive_matched, root):
+            continue
+        if pane is not None and pane in working_pane_ids:
+            continue
+        count += 1
+    return count
+
+
+def _working_pane_ids(agents: list[dict[str, Any]]) -> set[str]:
+    return {
+        pane_id
+        for agent in agents
+        if agent.get("agent_status") == "working"
+        for pane_id in (agent.get("pane_id"),)
+        if isinstance(pane_id, str) and pane_id
+    }
+
+
 ATTENTION_ITEM_LIMIT = 8
 TREE_PREFIXES = ("├─", "╰─", "│", "└")
 ATTENTION_CHIEF_TAB_RE = re.compile(
@@ -951,15 +1119,21 @@ def _find_active_working_roots(
 
 
 def build_attention_summary(
-    agents: list[dict[str, Any]], tabs: list[dict[str, Any]], workspaces: list[dict[str, Any]]
+    agents: list[dict[str, Any]],
+    tabs: list[dict[str, Any]],
+    workspaces: list[dict[str, Any]],
+    *,
+    background_working: int = 0,
 ) -> dict[str, Any]:
     tab_label_by_id = {tab.get("tab_id"): tab.get("label") or "" for tab in tabs if tab.get("tab_id")}
     workspace_label_by_id = {ws.get("workspace_id"): ws.get("label") or "" for ws in workspaces if ws.get("workspace_id")}
     statuses = [agent.get("agent_status") for agent in agents]
+    bg = max(0, int(background_working))
     summary: dict[str, Any] = {
         "available": True,
-        "total": len(agents),
-        "working": sum(status == "working" for status in statuses),
+        "total": len(agents) + bg,
+        "working": sum(status == "working" for status in statuses) + bg,
+        "background_working": bg,
         "idle": sum(status == "idle" for status in statuses),
         "done": sum(status == "done" for status in statuses),
         "blocked": sum(status == "blocked" for status in statuses),
@@ -1042,10 +1216,12 @@ def legacy_agent_summary() -> dict[str, Any]:
     except RuntimeError as error:
         return {"available": False, "detail": str(error)}
     statuses = [agent.get("agent_status") for agent in agents]
+    bg = count_headless_background_agents(_working_pane_ids(agents))
     return {
         "available": True,
-        "total": len(agents),
-        "working": sum(status == "working" for status in statuses),
+        "total": len(agents) + bg,
+        "working": sum(status == "working" for status in statuses) + bg,
+        "background_working": bg,
         "idle": sum(status == "idle" for status in statuses),
         "done": sum(status == "done" for status in statuses),
         "blocked": sum(status == "blocked" for status in statuses),
@@ -1065,7 +1241,8 @@ def live_agent_summary() -> dict[str, Any]:
         summary = legacy_agent_summary()
         summary["attention_available"] = False
         return summary
-    return build_attention_summary(agents, tabs, workspaces)
+    bg = count_headless_background_agents(_working_pane_ids(agents))
+    return build_attention_summary(agents, tabs, workspaces, background_working=bg)
 
 
 def internet_available() -> bool:
@@ -1222,7 +1399,10 @@ def arm(dry_run: bool, poll_seconds: int, quiet_seconds: int, warning_seconds: i
             warning_path.unlink()
 
         verify_herdr()
-        working = [agent for agent in list_agents() if agent.get("agent_status") == "working"]
+        agents = list_agents()
+        working = [agent for agent in agents if agent.get("agent_status") == "working"]
+        bg_working = count_headless_background_agents(_working_pane_ids(agents))
+        total_working = len(working) + bg_working
 
         state = {
             "schema_version": STATE_SCHEMA_VERSION,
@@ -1236,7 +1416,7 @@ def arm(dry_run: bool, poll_seconds: int, quiet_seconds: int, warning_seconds: i
             "warning_seconds": warning_seconds,
             "all_terminal_since": None,
             "monitoring_scope": LIVE_MONITORING_SCOPE,
-            "armed_working_count": len(working),
+            "armed_working_count": total_working,
             "completion_action": preferred_completion_action(),
             "network_unavailable_since": None,
             "targets": [],
@@ -1246,7 +1426,7 @@ def arm(dry_run: bool, poll_seconds: int, quiet_seconds: int, warning_seconds: i
         write_json(state_path, state)
     log(
         f"ARMED run={state['run_id']} scope={LIVE_MONITORING_SCOPE} "
-        f"working_at_arm={len(working)} completion_action={state['completion_action']} "
+        f"working_at_arm={total_working} completion_action={state['completion_action']} "
         f"warning_seconds={state['warning_seconds']} dry_run={dry_run}"
     )
     return 0
@@ -1349,6 +1529,13 @@ def evaluate_live_agents() -> tuple[str, list[str]]:
             return "refuse", statuses
         if status not in TERMINAL_STATUSES:
             return "active", statuses
+    bg_working = count_headless_background_agents(_working_pane_ids(agents), strict=True)
+    if bg_working is None:
+        statuses.append("headless_bg=proc-unreadable")
+        return "refuse", statuses
+    if bg_working > 0:
+        statuses.append(f"headless_bg={bg_working}")
+        return "active", statuses
     return "terminal", statuses or ["live_agents=0"]
 
 

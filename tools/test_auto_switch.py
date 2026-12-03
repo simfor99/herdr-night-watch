@@ -1873,3 +1873,51 @@ def test_phase3_discovery_stops_immediately_when_wallclock_budget_exhausted(worl
     assert out["bounces"] == []
     assert out["bounce_summary"]["executed"] == 0
     assert out["bounce_summary"]["stopped_reason"] == "wallclock_budget_reached"
+
+
+def test_untouched_100pct_account_with_null_five_hour_is_selected_on_drain():
+    """Brand-new/unused AGY accounts report weekly_pct=100 and five_hour_pct=None."""
+    accounts = [
+        _acc_entry("acc2", weekly_pct=0, five_hour_pct=75, weekly_reset=RESET_EARLIER, is_active=True),
+        _acc_entry("acc1", weekly_pct=0, five_hour_pct=None, weekly_reset=RESET_EARLIER, is_active=False),
+        _acc_entry("acc3", weekly_pct=100, five_hour_pct=None, weekly_reset=RESET_LATER, is_active=False),
+    ]
+    res = la._evaluate_auto_switch_decision(accounts, "acc2", "gemini")
+    assert res["action"] == "switch"
+    assert res["target_slot"] == "acc3"
+    assert res["trigger_reason"] == "weekly_exhausted"
+
+    # Partial/corrupt account (weekly < 100 and five_hour=None) stays fail-closed.
+    corrupt = [
+        _acc_entry("acc2", weekly_pct=0, five_hour_pct=75, weekly_reset=RESET_EARLIER, is_active=True),
+        _acc_entry("acc3", weekly_pct=50, five_hour_pct=None, weekly_reset=RESET_LATER, is_active=False),
+    ]
+    res_corrupt = la._evaluate_auto_switch_decision(corrupt, "acc2", "gemini")
+    assert res_corrupt["action"] == "all_slots_exhausted"
+
+
+def test_low_quota_cache_older_than_45s_forces_live_probe_and_switches_immediately(env, monkeypatch):
+    """Im Endspurt (<= 10 % 5h-Restkontingent) darf auto-switch keinem 60-180s alten Cache trauen."""
+    block = _setup_two_slots(env, active="acc2", switch_epoch=time.time() - 600)
+    _write_quotas(
+        env,
+        active="acc2",
+        switch_epoch=block["switch_epoch"],
+        updated_epoch=time.time() - 60,  # > 45s, aber <= 180s
+        accounts=[
+            _acc_entry("acc1", weekly_pct=96, five_hour_pct=91, weekly_reset=RESET_LATER, is_active=False),
+            _acc_entry("acc2", weekly_pct=68, five_hour_pct=6, weekly_reset=RESET_EARLIER, is_active=True),
+        ],
+    )
+    # In Wahrheit ist acc2 inzwischen auf 1 % gefallen -> muss sofort live gemessen und umgeschaltet werden!
+    set_usage(env, {
+        "a@example.test": tsv(91, 96, 91, 96, resetw=RESET_LATER),
+        "b@example.test": tsv(1, 68, 1, 68, resetw=RESET_EARLIER),
+    })
+
+    out = json.loads(la.cmd_auto_switch(env.adapter, as_json=True, no_bounce=True))
+
+    assert out["probe_used"] is True
+    assert out["decision"] == "switched"
+    assert out["target_slot"] == "acc1"
+    assert out["trigger_reason"] == "five_hour_exhausted"
