@@ -770,3 +770,115 @@ def test_a_conflicting_pane_session_blocks_the_final_guard(world):
     with pytest.raises(la.CliError, match="konversation_geaendert"):
         la.execute_bounce(la.ADAPTERS["agy"], plan, herdr, proc=world.proc, exit_timeout_s=0.1, poll_s=0.01)
     assert herdr.calls == []
+
+
+@pytest.mark.parametrize("screen,expected", [
+    ("─" * 40 + "\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n" + "─" * 40, False),
+    ("─" * 40 + "\n> Plan mode: read-only planning (shift+tab to cycle)\n" + "─" * 40, False),
+    ("─" * 40 + "\n> Manual mode: confirm all edits & commands (shift+tab to cycle)\n" + "─" * 40, False),
+    ("─" * 40 + "\n> Auto mode: edits & safe commands auto-a...\n" + "─" * 40, False),
+    ("─" * 40 + "\n❯ Auto mode: edits & safe commands auto-a…\n" + "─" * 40, False),
+    ("─" * 40 + "\n> [Image #1] Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n" + "─" * 40, True),
+    ("─" * 40 + "\n> Auto mode: mein echter Entwurf\n" + "─" * 40, True),
+])
+def test_composer_draft_ignores_agy_idle_mode_placeholders(screen, expected):
+    assert la.composer_draft(screen) is expected
+
+
+def test_wakeup_avoids_forbidden_home_cwd_and_bypasses_historical_limit_guard(world, tmp_path, monkeypatch):
+    """Regression für Sherlock-512-Vorfall (03.12.2026): systemd startet in $HOME; nach Resume steht noch
+    die historische 'Individual quota reached'-Zeile auf dem Screen. _wakeup muss ein Nicht-$HOME-cwd,
+    --ignore-limit-guard, --sender-label und eine bereinigte HERDR_PANE_ID-Umgebung verwenden."""
+    probe_script = tmp_path / "probe_chat.sh"
+    env_dump = tmp_path / "env.txt"
+    cwd_dump = tmp_path / "cwd.txt"
+    args_dump = tmp_path / "args.txt"
+    marker = tmp_path / "work.marker"
+    probe_script.write_text(
+        "#!/bin/sh\n"
+        f"pwd > '{cwd_dump}'\n"
+        f"printf '%s|%s|%s' \"${{HERDR_PANE_ID:-}}\" \"${{HERDR_TAB_ID:-}}\" \"${{HERDR_WORKSPACE_ID:-}}\" > '{env_dump}'\n"
+        f"for a in \"$@\"; do printf '%s\\0' \"$a\"; done > '{args_dump}'\n"
+        f"touch '{marker}'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    probe_script.chmod(0o755)
+    monkeypatch.setenv("HERDR_CHAT_BIN", str(probe_script))
+    monkeypatch.setenv("HERDR_PANE_ID", "w1NA:p2K")
+    monkeypatch.setenv("HERDR_TAB_ID", "w1NA:t2K")
+    monkeypatch.setenv("HERDR_WORKSPACE_ID", "w1NA")
+
+    herdr = FakeHerdr([pane(pane_id="w60X:p6")], marker=marker)
+    res = la._wakeup(herdr, "w60X:p6", 1.0, 1.0, 0.01, cwd=str(Path.home()))
+
+    assert res == {"wakeup_sent": True, "wakeup_status": "working_seen"}
+    used_cwd = Path(cwd_dump.read_text(encoding="utf-8").strip()).resolve()
+    assert used_cwd != Path.home().resolve()
+    assert env_dump.read_text(encoding="utf-8") == "||"
+    args = [a for a in args_dump.read_text(encoding="utf-8").split("\0") if a]
+    assert args[0] == "send" and args[1] == "--durable"
+    assert "--ignore-limit-guard" in args
+    assert args[args.index("--sender-label") + 1] == la.WAKEUP_SENDER_LABEL
+    assert Path(args[args.index("--worktree") + 1]).resolve() == used_cwd
+    assert args[-2] == "w60X:p6" and args[-1] == la.WAKEUP_TEXT
+
+
+def test_bounce_steps_heals_clobbered_token_immediately_before_restart(world, monkeypatch):
+    """Schließt das Clobber-Rennen zwischen /exit und Neustart (herdr-fork-Vorfall 03.12.2026):
+    Überschreibt der sich beendende alte agy-Prozess beim /exit noch einmal das Live-Token,
+    muss _bounce_steps unmittelbar vor dem Start des neuen Prozesses heal_locked ausführen."""
+    add_agy(world.proc, 4242, "w1:p1", cwd=world.cwd)
+    events: list[str] = []
+
+    def fake_heal(_adapter):
+        events.append("heal")
+        return "clobber_recovered"
+
+    monkeypatch.setattr(la, "heal_locked", fake_heal)
+
+    def on_run(fake, pane_id, text):
+        if text == "/exit":
+            events.append("exit")
+            shutil.rmtree(world.proc / "4242")
+        elif text.startswith("cd "):
+            events.append("restart")
+            add_agy(world.proc, 5151, "w1:p1", cwd=world.cwd)
+
+    herdr = FakeHerdr([pane()], on_run=on_run)
+    plan = la.plan_bounce(la.ADAPTERS["agy"], "w1:p1", herdr, proc=world.proc)
+    res = la.execute_bounce(
+        la.ADAPTERS["agy"], plan, herdr, proc=world.proc,
+        exit_timeout_s=2, start_timeout_s=2, poll_s=0.01, resume_prompt=False,
+    )
+
+    assert res["status"] == "ok"
+    assert events == ["heal", "exit", "heal", "restart"]
+
+
+def test_bounce_steps_fails_closed_when_post_exit_heal_is_unreadable_or_raises(world, monkeypatch):
+    add_agy(world.proc, 4242, "w1:p1", cwd=world.cwd)
+    calls = {"n": 0}
+
+    def corrupt_after_exit(_adapter):
+        calls["n"] += 1
+        return "current" if calls["n"] == 1 else "unreadable"
+
+    monkeypatch.setattr(la, "heal_locked", corrupt_after_exit)
+
+    def on_run(fake, pane_id, text):
+        if text == "/exit":
+            shutil.rmtree(world.proc / "4242")
+
+    herdr = FakeHerdr([pane()], on_run=on_run)
+    plan = la.plan_bounce(la.ADAPTERS["agy"], "w1:p1", herdr, proc=world.proc)
+    res = la.execute_bounce(
+        la.ADAPTERS["agy"], plan, herdr, proc=world.proc,
+        exit_timeout_s=2, start_timeout_s=2, poll_s=0.01, resume_prompt=False,
+    )
+
+    assert res["status"] == "failed"
+    assert res["stage"] == "heal"
+    assert res["heal"] == "unreadable"
+    assert res["recommended_action"] == "herdr-mutter-kind"
+    assert [c[1] for c in herdr.calls] == ["/exit"]

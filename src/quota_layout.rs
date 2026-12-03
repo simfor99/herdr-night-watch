@@ -189,14 +189,26 @@ pub(crate) fn minimized_reset(quota: &ProviderQuota) -> Option<(&str, bool)> {
         return None;
     }
     if quota.id == ProviderId::Codex {
-        if quota.explicit_provider_throttle {
-            return None;
-        }
         if quota.week_is_throttled() {
             return quota.week_reset.as_deref().map(|reset| (reset, false));
         }
         if quota.five_hour_is_throttled() {
             return quota.five_hour_reset.as_deref().map(|reset| (reset, true));
+        }
+        if quota.explicit_provider_throttle {
+            // AppServer reports `is_throttled: true` without per-window lock flags.
+            // When exactly one window is genuinely at 0% (not a <100% rounded value),
+            // surface its reset instead of leaving the collapsed card completely blank.
+            let week_empty =
+                quota.week_percent == Some(0) && quota.week_consumed_pct.is_none_or(|c| c >= 100.0);
+            let five_h_empty = quota.five_hour_percent == Some(0);
+            if week_empty && !five_h_empty {
+                return quota.week_reset.as_deref().map(|reset| (reset, false));
+            }
+            if five_h_empty && !week_empty {
+                return quota.five_hour_reset.as_deref().map(|reset| (reset, true));
+            }
+            return None;
         }
         return None;
     }
@@ -218,6 +230,52 @@ pub(crate) fn fit_reset_text(full: &str, available: f32, measure: impl Fn(&str) 
         Some(index) => full[..index].to_string(),
         None => full.to_string(),
     }
+}
+
+/// Picks a non-overlapping `(left, right)` footer text pair for a limit block row.
+/// Tries full texts first, then compacts the verbose pool-coverage suffix, then drops
+/// the parenthesized date suffix on the left reset text, and finally drops the pool
+/// suffix if space is still tight. Callers should still clip `right` at `left + gap`.
+pub(crate) fn fit_footer_pair(
+    left: &str,
+    right: &str,
+    total_width: f32,
+    gap: f32,
+    measure: impl Fn(&str) -> f32,
+) -> (String, String) {
+    let fits = |l: &str, r: &str| {
+        if r.is_empty() {
+            true
+        } else {
+            measure(l) + gap + measure(r) <= total_width
+        }
+    };
+
+    if fits(left, right) {
+        return (left.to_string(), right.to_string());
+    }
+
+    let right_compact = right
+        .replace("Pool deckt bis Refill", "Pool deckt")
+        .replace("pool covers until refill", "pool covers");
+    if fits(left, &right_compact) {
+        return (left.to_string(), right_compact);
+    }
+
+    let left_short = match left.find(" (") {
+        Some(index) => &left[..index],
+        None => left,
+    };
+    if fits(left_short, &right_compact) {
+        return (left_short.to_string(), right_compact);
+    }
+
+    let right_base = right
+        .split(" · Pool deckt")
+        .next()
+        .and_then(|s| s.split(" · pool covers").next())
+        .unwrap_or(right);
+    (left_short.to_string(), right_base.to_string())
 }
 
 #[cfg(test)]
@@ -374,7 +432,8 @@ mod tests {
     }
 
     #[test]
-    fn minimized_codex_with_rounded_zero_week_without_confirmed_lock_hides_week_reset() {
+    fn minimized_codex_explicit_throttle_shows_reset_only_for_unambiguous_empty_window() {
+        // Explicit provider throttle with week == 0% and five_hour > 0%: week is the sole empty window.
         let mut codex = ProviderQuota::new(
             ProviderId::Codex,
             "Codex",
@@ -388,11 +447,34 @@ mod tests {
         codex.five_hour_confirmed_exhausted = false;
         codex.explicit_provider_throttle = true;
         codex.is_throttled = true;
+        assert_eq!(minimized_reset(&codex), Some(("25.11. (12:00)", false)));
+
+        // Neither window at 0% (ambiguous provider throttle): still hides reset.
+        codex.week_percent = Some(15);
         assert_eq!(minimized_reset(&codex), None);
 
+        // Confirmed 5h exhaustion still shows 5h reset.
         codex.explicit_provider_throttle = false;
         codex.five_hour_confirmed_exhausted = true;
         assert_eq!(minimized_reset(&codex), Some(("16:34", true)));
+    }
+
+    #[test]
+    fn minimized_codex_with_confirmed_week_lock_and_explicit_throttle_shows_week_reset() {
+        let mut codex = ProviderQuota::new(
+            ProviderId::Codex,
+            "Codex",
+            "OpenAI",
+            Some(100),
+            Some("22:53".into()),
+            Some(0),
+            Some("02.12. (15:27)".into()),
+        );
+        codex.week_confirmed_exhausted = true;
+        codex.five_hour_confirmed_exhausted = false;
+        codex.explicit_provider_throttle = true;
+        codex.is_throttled = true;
+        assert_eq!(minimized_reset(&codex), Some(("02.12. (15:27)", false)));
     }
 
     fn agy_account_card(account: &str) -> ProviderQuota {
@@ -576,5 +658,45 @@ mod tests {
         assert!(!card_is_minimized(&standby_healthy, false, &expanded));
         assert!(!toggle_replaced_account_expanded(&mut expanded, &standby_healthy));
         assert!(card_is_minimized(&standby_healthy, false, &expanded));
+    }
+
+    #[test]
+    fn footer_pair_compacts_pool_suffix_and_reset_date_before_collision() {
+        let left = "Reset in ~3d 2h (03.12. 13:12)";
+        let right = "Pace: 1.71x · -3d Defizit · Pool deckt bis Refill";
+        let measure = |text: &str| text.chars().count() as f32 * 6.0;
+
+        // Wide enough for both full texts.
+        assert_eq!(
+            fit_footer_pair(left, right, 600.0, 8.0, measure),
+            (left.to_string(), right.to_string())
+        );
+
+        // Tighter: compacts "Pool deckt bis Refill" -> "Pool deckt" first.
+        assert_eq!(
+            fit_footer_pair(left, right, 430.0, 8.0, measure),
+            (
+                left.to_string(),
+                "Pace: 1.71x · -3d Defizit · Pool deckt".to_string()
+            )
+        );
+
+        // Typical 3-account card width: drops left date suffix while keeping compact pool hint.
+        assert_eq!(
+            fit_footer_pair(left, right, 360.0, 8.0, measure),
+            (
+                "Reset in ~3d 2h".to_string(),
+                "Pace: 1.71x · -3d Defizit · Pool deckt".to_string()
+            )
+        );
+
+        // Very narrow: drops pool suffix too so left and right still fit cleanly.
+        assert_eq!(
+            fit_footer_pair(left, right, 260.0, 8.0, measure),
+            (
+                "Reset in ~3d 2h".to_string(),
+                "Pace: 1.71x · -3d Defizit".to_string()
+            )
+        );
     }
 }

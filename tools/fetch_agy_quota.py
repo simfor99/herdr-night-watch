@@ -90,13 +90,17 @@ def _project_registry_snapshot(snapshot):
         })
     pooled_count = eff["pooled_count"]
     refill = _epoch(eff["next_refill_at"]) if pooled_count >= 2 else None
-    return {
+    out = {
         "version": 1,
         "active_account": provider["active_account"],
         "pooled_count": pooled_count,
         "pool_next_refill_epoch": refill,
         "accounts": accounts,
     }
+    rolling_24h = eff.get("rolling_24h") if pooled_count >= 2 else None
+    if isinstance(rolling_24h, dict):
+        out["pool_rolling_24h"] = rolling_24h
+    return out
 
 
 def _has_active_slots(llm):

@@ -8513,17 +8513,6 @@ fn draw_smooth_limit_block(
     } else {
         format!("{pct}% {}", language.text("frei", "free"))
     };
-    let footer_left_galley = painter.layout_no_wrap(
-        footer_left.into(),
-        egui::FontId::monospace(9.5),
-        egui::Color32::from_rgb(148, 163, 184),
-    );
-    let footer_y = track_y + 5.0;
-    painter.galley(
-        egui::pos2(top_left.x, footer_y),
-        footer_left_galley,
-        egui::Color32::from_rgb(148, 163, 184),
-    );
 
     // Right: Tempo / Pace
     let (pace_text, pace_ratio_opt) = if let Some(hint) = standby_hint_5h.clone() {
@@ -8541,9 +8530,33 @@ fn draw_smooth_limit_block(
             forecast.pace_ratio,
         )
     };
-    if !pace_text.is_empty() {
+
+    let footer_font = egui::FontId::monospace(9.5);
+    let left_color = egui::Color32::from_rgb(148, 163, 184);
+    let footer_gap = 8.0;
+    let (left_shown, right_shown) = crate::quota_layout::fit_footer_pair(
+        &footer_left,
+        &pace_text,
+        width,
+        footer_gap,
+        |text| painter.layout_no_wrap(text.to_string(), footer_font.clone(), left_color).size().x,
+    );
+    let footer_left_galley = painter.layout_no_wrap(
+        left_shown,
+        footer_font.clone(),
+        left_color,
+    );
+    let left_w = footer_left_galley.size().x;
+    let footer_y = track_y + 5.0;
+    painter.galley(
+        egui::pos2(top_left.x, footer_y),
+        footer_left_galley,
+        left_color,
+    );
+
+    if !right_shown.is_empty() {
         let pace_color = if standby_hint_5h.is_some() {
-            egui::Color32::from_rgb(148, 163, 184)
+            left_color
         } else if let Some(reach) = standby_pool {
             pool_tone_color(reach.tone())
         } else {
@@ -8562,12 +8575,17 @@ fn draw_smooth_limit_block(
         };
 
         let footer_right_galley = painter.layout_no_wrap(
-            pace_text.into(),
-            egui::FontId::monospace(9.5),
+            right_shown,
+            footer_font,
             pace_color,
         );
-        let right_x = top_left.x + width - footer_right_galley.size().x;
-        painter.galley(
+        let right_min_x = top_left.x + left_w + footer_gap;
+        let right_x = (top_left.x + width - footer_right_galley.size().x).max(right_min_x);
+        let right_clip = egui::Rect::from_min_max(
+            egui::pos2(right_min_x, footer_y - 2.0),
+            egui::pos2((top_left.x + width).max(right_min_x), footer_y + 18.0),
+        );
+        painter.with_clip_rect(right_clip).galley(
             egui::pos2(right_x, footer_y),
             footer_right_galley,
             pace_color,
@@ -8648,27 +8666,43 @@ fn draw_pool_limit_block(
     let refill_raw = reach.refill_reset_raw();
     let reset_phrase = format_reset_phrase(Some(&refill_raw), false, language);
     let footer_left = format!("Reset {reset_phrase}");
-    let footer_left_galley = painter.layout_no_wrap(
-        footer_left.into(),
-        egui::FontId::monospace(9.5),
-        egui::Color32::from_rgb(148, 163, 184),
+    let pace_text = reach.pace_text(language);
+    let footer_font = egui::FontId::monospace(9.5);
+    let left_color = egui::Color32::from_rgb(148, 163, 184);
+    let footer_gap = 8.0;
+    let (left_shown, right_shown) = crate::quota_layout::fit_footer_pair(
+        &footer_left,
+        &pace_text,
+        width,
+        footer_gap,
+        |text| painter.layout_no_wrap(text.to_string(), footer_font.clone(), left_color).size().x,
     );
+    let footer_left_galley = painter.layout_no_wrap(
+        left_shown,
+        footer_font.clone(),
+        left_color,
+    );
+    let left_w = footer_left_galley.size().x;
     let footer_y = track_y + 5.0;
     painter.galley(
         egui::pos2(top_left.x, footer_y),
         footer_left_galley,
-        egui::Color32::from_rgb(148, 163, 184),
+        left_color,
     );
 
-    let pace_text = reach.pace_text(language);
-    if !pace_text.is_empty() {
+    if !right_shown.is_empty() {
         let footer_right_galley = painter.layout_no_wrap(
-            pace_text.into(),
-            egui::FontId::monospace(9.5),
+            right_shown,
+            footer_font,
             tone_color,
         );
-        let right_x = top_left.x + width - footer_right_galley.size().x;
-        painter.galley(
+        let right_min_x = top_left.x + left_w + footer_gap;
+        let right_x = (top_left.x + width - footer_right_galley.size().x).max(right_min_x);
+        let right_clip = egui::Rect::from_min_max(
+            egui::pos2(right_min_x, footer_y - 2.0),
+            egui::pos2((top_left.x + width).max(right_min_x), footer_y + 18.0),
+        );
+        painter.with_clip_rect(right_clip).galley(
             egui::pos2(right_x, footer_y),
             footer_right_galley,
             tone_color,

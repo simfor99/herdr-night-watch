@@ -44,6 +44,9 @@ DRAIN_ZERO_THRESHOLD_PCT = 2
 FEFO_RETURN_FIVE_HOUR_MIN_PCT = 20
 AUTO_SWITCH_WALLCLOCK_BUDGET_S = 120.0
 AUTO_SWITCH_STALE_CACHE_MAX_AGE_S = 120.0
+LOW_QUOTA_LIVE_PROBE_PCT = 10
+LOW_WEEKLY_LIVE_PROBE_PCT = DRAIN_ZERO_THRESHOLD_PCT + 2
+LOW_QUOTA_MAX_CACHE_AGE_S = 45.0
 AUTO_SWITCH_BOUNCE_LOCK_FILE = "auto-switch-bounce.lock"
 USAGE_TIMEOUT_S = 12
 DEFAULT_AGY_BIN = str(Path.home() / ".local" / "bin" / "agy")
@@ -1331,13 +1334,30 @@ def probe_slots(
         return {slot_id: fut.result() for slot_id, fut in futures.items()}
 
 
+def _effective_five_hour_pct(lane_data: dict[str, Any]) -> int | float | None:
+    """Return five_hour_pct, or 100 for untouched accounts (weekly_pct == 100, five_hour_pct is None).
+
+    Unused/freshly-reset AGY accounts report Weekly: 100% without a Five Hour window until
+    their first prompt; treating five_hour_pct=None as 0 falsely marks a 100% reserve exhausted.
+    """
+    if not isinstance(lane_data, dict):
+        return None
+    fh = lane_data.get("five_hour_pct")
+    if isinstance(fh, (int, float)) and not isinstance(fh, bool) and math.isfinite(fh):
+        return fh
+    wk = lane_data.get("weekly_pct")
+    if isinstance(wk, (int, float)) and not isinstance(wk, bool) and math.isfinite(wk) and wk >= 100:
+        return 100
+    return None
+
+
 def _recommend_slot(accounts: list[dict[str, Any]], lane: str) -> str | None:
     healthy = [a for a in accounts if a["auth_state"] == AUTH_OK and a["lanes"][lane]["weekly_pct"] is not None]
     strict = [
         a
         for a in healthy
         if a["lanes"][lane]["weekly_pct"] >= FLOOR_PCT
-        and (a["lanes"][lane]["five_hour_pct"] or 0) >= FEFO_FIVE_HOUR_MIN_PCT
+        and (_effective_five_hour_pct(a["lanes"][lane]) or 0) >= FEFO_FIVE_HOUR_MIN_PCT
     ]
     if strict:
         best = min(
@@ -1346,16 +1366,193 @@ def _recommend_slot(accounts: list[dict[str, Any]], lane: str) -> str | None:
         )
         return best["id"]
     if healthy:
-        best = max(healthy, key=lambda a: a["lanes"][lane]["five_hour_pct"] or -1)
+        best = max(healthy, key=lambda a: _effective_five_hour_pct(a["lanes"][lane]) or -1)
         return best["id"]
     return None
 
 
-def _effective_lane(accounts: list[dict[str, Any]], lane: str, active_id: str | None, now: float) -> dict[str, Any]:
+POOL_HISTORY_WINDOW_S = 86_400
+POOL_HISTORY_RETENTION_S = 90_000
+POOL_HISTORY_MIN_SAMPLE_GAP_S = 300
+POOL_HISTORY_MAX_SAMPLES = 720
+
+
+def _extract_pool_history_slots(accounts: list[dict[str, Any]], lane: str) -> dict[str, dict[str, Any]]:
+    slots: dict[str, dict[str, Any]] = {}
+    for acc in accounts:
+        slot_id = acc.get("id")
+        if not isinstance(slot_id, str) or not slot_id or acc.get("auth_state") != AUTH_OK:
+            continue
+        lane_data = (acc.get("lanes") or {}).get(lane) or {}
+        wk = lane_data.get("weekly_pct")
+        if not isinstance(wk, (int, float)) or isinstance(wk, bool) or not math.isfinite(wk):
+            continue
+        rst = lane_data.get("weekly_reset")
+        slots[slot_id] = {
+            "w": round(float(wk), 2),
+            "r": rst if isinstance(rst, str) and rst else None,
+        }
+    return slots
+
+
+def _load_pool_history_samples(path: Path, now: float) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(doc, dict) or not isinstance(doc.get("samples"), list):
+        return []
+    cutoff = now - POOL_HISTORY_RETENTION_S
+    cleaned: list[dict[str, Any]] = []
+    for item in doc["samples"]:
+        if not isinstance(item, dict):
+            continue
+        ts = item.get("ts")
+        slots = item.get("slots")
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool) or not isinstance(slots, dict):
+            continue
+        if ts < cutoff or ts > now + 60:
+            continue
+        valid_slots: dict[str, dict[str, Any]] = {}
+        for sid, sdata in slots.items():
+            if not isinstance(sid, str) or not isinstance(sdata, dict):
+                continue
+            w = sdata.get("w")
+            r = sdata.get("r")
+            if isinstance(w, (int, float)) and not isinstance(w, bool) and math.isfinite(w):
+                valid_slots[sid] = {"w": float(w), "r": r if isinstance(r, str) else None}
+        if valid_slots:
+            cleaned.append({"ts": float(ts), "slots": valid_slots})
+    cleaned.sort(key=lambda entry: entry["ts"])
+    return cleaned[-POOL_HISTORY_MAX_SAMPLES:]
+
+
+def _slot_delta_consumed(prev: dict[str, Any], curr: dict[str, Any]) -> tuple[float, bool]:
+    """Return (consumed_delta_pct, update_baseline) between two healthy observations of one slot."""
+    w_prev = float(prev["w"])
+    w_curr = float(curr["w"])
+    r_prev = iso_to_epoch(prev.get("r"))
+    r_curr = iso_to_epoch(curr.get("r"))
+    if r_prev is not None and r_curr is not None:
+        reset_happened = (r_curr - r_prev) > 3600
+    else:
+        reset_happened = w_curr >= 95.0 and w_curr > w_prev + 20.0
+    if reset_happened:
+        return max(0.0, 100.0 - w_curr), True
+    if w_curr <= w_prev:
+        return w_prev - w_curr, True
+    # Upward API correction/jitter within the same reset cycle: zero phantom burn, advance baseline to curr.
+    return 0.0, True
+
+
+def compute_pool_burn_24h(samples: list[dict[str, Any]], now: float) -> dict[str, Any]:
+    """Compute rolling <=24h pool consumption across slot switches and weekly resets."""
+    if not samples:
+        return {"consumed_pct": 0.0, "span_seconds": 0}
+    cutoff = now - POOL_HISTORY_WINDOW_S
+    before = [s for s in samples if s["ts"] <= cutoff]
+    after = [s for s in samples if s["ts"] > cutoff]
+    if not after:
+        return {"consumed_pct": 0.0, "span_seconds": 0}
+
+    total_consumed = 0.0
+    last_seen: dict[str, dict[str, Any]] = {}
+
+    if before:
+        anchor = before[-1]
+        first = after[0]
+        dt_total = first["ts"] - anchor["ts"]
+        frac = ((first["ts"] - cutoff) / dt_total) if dt_total > 1e-6 else 1.0
+        frac = max(0.0, min(1.0, frac))
+        for sid, sdata in anchor["slots"].items():
+            last_seen[sid] = sdata
+        for sid, cdata in first["slots"].items():
+            if sid in last_seen:
+                delta, advance = _slot_delta_consumed(last_seen[sid], cdata)
+                total_consumed += delta * frac
+                if advance:
+                    last_seen[sid] = cdata
+            else:
+                last_seen[sid] = cdata
+        seq = after[1:]
+        start_ts = cutoff
+    else:
+        for sid, cdata in after[0]["slots"].items():
+            last_seen[sid] = cdata
+        seq = after[1:]
+        start_ts = after[0]["ts"]
+
+    for sample in seq:
+        for sid, cdata in sample["slots"].items():
+            if sid in last_seen:
+                delta, advance = _slot_delta_consumed(last_seen[sid], cdata)
+                total_consumed += delta
+                if advance:
+                    last_seen[sid] = cdata
+            else:
+                last_seen[sid] = cdata
+
+    span_s = max(0, min(POOL_HISTORY_WINDOW_S, int(round(now - start_ts))))
+    return {
+        "consumed_pct": round(total_consumed, 2),
+        "span_seconds": span_s,
+    }
+
+
+def _pool_history_path(provider: str, lane: str) -> Path:
+    return state_dir() / f"pool-burn-history-{provider}-{lane}.json"
+
+
+def _update_or_read_pool_burn_24h(
+    provider: str,
+    lane: str,
+    accounts: list[dict[str, Any]],
+    now: float,
+    *,
+    persist: bool,
+) -> dict[str, Any]:
+    path = _pool_history_path(provider, lane)
+    samples = _load_pool_history_samples(path, now)
+    curr_slots = _extract_pool_history_slots(accounts, lane)
+    if curr_slots:
+        prev_w = {k: v["w"] for k, v in samples[-1]["slots"].items()} if samples else None
+        curr_w = {k: v["w"] for k, v in curr_slots.items()}
+        should_append = (
+            not samples
+            or (now - samples[-1]["ts"]) >= POOL_HISTORY_MIN_SAMPLE_GAP_S
+            or prev_w != curr_w
+        )
+        working = [*samples, {"ts": round(float(now), 3), "slots": curr_slots}] if should_append else samples
+        if persist and should_append:
+            kept = [s for s in working if s["ts"] >= now - POOL_HISTORY_RETENTION_S][-POOL_HISTORY_MAX_SAMPLES:]
+            try:
+                atomic_write(
+                    path,
+                    (json.dumps({"version": 1, "samples": kept}, separators=(",", ":")) + "\n").encode("utf-8"),
+                    owner_only=True,
+                )
+            except OSError:
+                pass
+    else:
+        working = samples
+    return compute_pool_burn_24h(working, now)
+
+
+def _effective_lane(
+    accounts: list[dict[str, Any]],
+    lane: str,
+    active_id: str | None,
+    now: float,
+    *,
+    provider: str = "agy",
+    rolling_24h: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     pooled = [a for a in accounts if a["auth_state"] == AUTH_OK and a["lanes"][lane]["weekly_pct"] is not None]
     spendable = [
         a for a in pooled
-        if (a["lanes"][lane]["weekly_pct"] or 0) > 0 and (a["lanes"][lane]["five_hour_pct"] or 0) > 0
+        if (a["lanes"][lane]["weekly_pct"] or 0) > 0 and (_effective_five_hour_pct(a["lanes"][lane]) or 0) > 0
     ]
     refill_candidates = [
         iso_to_epoch(a["lanes"][lane]["weekly_reset"])
@@ -1368,6 +1565,7 @@ def _effective_lane(accounts: list[dict[str, Any]], lane: str, active_id: str | 
     bridge_sum = sum(max(0, a["lanes"][lane]["weekly_pct"] - FLOOR_PCT) for a in pooled)
     bridge = round(bridge_sum / bridge_days, 1) if pooled else 0.0
     steady = round(len(pooled) * (100 - FLOOR_PCT) / 7.0, 1)
+    r24 = rolling_24h if rolling_24h is not None else _update_or_read_pool_burn_24h(provider, lane, accounts, now, persist=False)
     return {
         "pooled_count": len(pooled),
         "spendable_count": len(spendable),
@@ -1377,6 +1575,7 @@ def _effective_lane(accounts: list[dict[str, Any]], lane: str, active_id: str | 
         "steady_daily_pct": steady,
         "sustainable_daily_pct": round(min(bridge, steady), 1),
         "recommended_slot_fefo": _recommend_slot(accounts, lane),
+        "rolling_24h": r24 if len(pooled) >= 2 else None,
     }
 
 
@@ -1445,6 +1644,11 @@ def fetch_provider_status(
             if copy.deepcopy(provider_block(load_registry(), adapter)) != block:
                 snapshot["registry_changed"] = True
                 return snapshot
+            prov_accounts = snapshot["providers"][adapter.name]["accounts"]
+            for lane in adapter.lanes:
+                r24 = _update_or_read_pool_burn_24h(adapter.name, lane, prov_accounts, current, persist=True)
+                eff_lane = snapshot["providers"][adapter.name]["effective"]["lanes"][lane]
+                eff_lane["rolling_24h"] = r24 if eff_lane["pooled_count"] >= 2 else None
             atomic_write(
                 state_dir() / "quotas.json",
                 (json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
@@ -1588,9 +1792,28 @@ HERDR_CHAT_DEFAULT = str(
 WAKEUP_BETREFF = "Konto-Wechsel abgeschlossen: Arbeit fortsetzen"
 WAKEUP_TEXT = ("Konto-Wechsel abgeschlossen — bitte unterbrochene Arbeit fortsetzen "
                "und ungelesene Briefkasten-Nachrichten abarbeiten.")
+WAKEUP_SENDER_LABEL = "Briefkasten › llm-account"
 WAKEUP_BANNER = "esc to dismiss"
 WAKEUP_READY_TIMEOUT_S = 20.0
 WAKEUP_WORK_TIMEOUT_S = 10.0
+AGY_MODE_IDLE_HINTS = (
+    "auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+    "plan mode: read-only planning (shift+tab to cycle)",
+    "manual mode: confirm all edits & commands (shift+tab to cycle)",
+)
+COMPOSER_EXACT_IDLE_HINTS = frozenset({
+    "resend your message to try again",
+    "ask codex to do anything",
+    "ask anything",
+    "type your message",
+    "type your message...",
+    *AGY_MODE_IDLE_HINTS,
+})
+AGY_TRUNCATED_TAIL_RE = re.compile(r"^(.+?)(?:\.\.\.|…)$")
+AGY_UNSUBMITTED_ATTACHMENT_RE = re.compile(
+    r"(?:📎[^\n]*\battached\b|\[(?:Image|Media|Attachment|File)\s*#\d+\]|\buploaded_media_\d+\b)",
+    re.IGNORECASE,
+)
 PROTECTED_TAB_PREFIXES = ("vermarkter", "design studio", "architekt", "senior-architekt", "eskalations-architekt")
 # AUTH-HEAL-1a: menschliche Diskussions-Tabs sind immer gesperrt, Architekten-Tabs nur beim 401-Grund.
 HUMAN_PROTECTED_TAB_PREFIXES = ("vermarkter", "design studio")
@@ -1602,7 +1825,7 @@ ANTI_LOOP_COOLDOWN_S = 1800.0
 FOCUSED_IDLE_SETTLE_S = 60.0
 ANTI_LOOP_STATE_FILE = "bounce-state.json"
 ANTI_LOOP_LOCK_FILE = "bounce-state.lock"
-QUIET_RECHECK_S = 30.0
+QUIET_RECHECK_S = 5.0
 HARNESS_INFRA_NAMES = frozenset({"mcp", "language_server", "statusline.sh"})
 ACTIVE_STATUS_RE = re.compile(r"esc to interrupt|\b[1-9]\d* task\(s\)|\brunning\b", re.IGNORECASE)
 AUTH_401_RE = re.compile(
@@ -2127,6 +2350,26 @@ def live_blockers(status: str | None, draft: bool | None) -> list[str]:
     return blockers
 
 
+def _is_idle_composer_placeholder(text: str) -> bool:
+    """Erkennt bekannte Leerlauf-Platzhalter von AGY/Claude/Codex (inkl. gekürzter Modus-Hinweise)."""
+    cleaned = text.strip()
+    if not cleaned:
+        return True
+    if AGY_UNSUBMITTED_ATTACHMENT_RE.search(cleaned):
+        return False
+    lowered = cleaned.lower()
+    if lowered in COMPOSER_EXACT_IDLE_HINTS:
+        return True
+    m = AGY_TRUNCATED_TAIL_RE.match(lowered)
+    if m:
+        stem = m.group(1)
+        if len(stem) >= 12 and any(
+            len(stem) < len(hint) and stem == hint[: len(stem)] for hint in AGY_MODE_IDLE_HINTS
+        ):
+            return True
+    return False
+
+
 def composer_draft(screen: str) -> bool | None:
     """True: Entwurfstext im Composer. False: Composer leer. None: Composer nicht eindeutig erkennbar."""
     lines = screen.splitlines()
@@ -2134,11 +2377,11 @@ def composer_draft(screen: str) -> bool | None:
     for i in range(len(lines) - 2):
         if lines[i].strip().startswith("─") and lines[i + 2].strip().startswith("─"):
             prompt = lines[i + 1].lstrip()
-            if prompt.startswith(">"):
+            if prompt and prompt[0] in (">", "›", "❯"):
                 found = prompt[1:].strip()
     if found is None:
         return None
-    return found != ""
+    return not _is_idle_composer_placeholder(found)
 
 
 def conversation_sizes(conversation_id: str) -> tuple[int, int]:
@@ -2355,7 +2598,7 @@ def execute_bounce(adapter: AgyAdapter, plan: dict[str, Any], herdr: Any, *, pro
     if result["status"] == "ok":
         if resume_prompt:
             result.update(_wakeup(herdr, pane_id, ready_timeout_s, work_timeout_s, poll_s,
-                                  replay_msg_ids=plan["replay_msg_ids"]))
+                                  replay_msg_ids=plan["replay_msg_ids"], cwd=plan.get("cwd")))
         else:
             result.update({"wakeup_sent": False, "wakeup_status": "disabled"})
     log_event(
@@ -2450,8 +2693,37 @@ def _pane_status(herdr: Any, pane_id: str) -> str | None:
     return next((p.get("agent_status") for p in herdr.pane_list() if p.get("pane_id") == pane_id), None)
 
 
+def _wakeup_safe_cwd(preferred_cwd: str | None) -> str:
+    """Liefert ein gültiges Arbeitsverzeichnis ungleich $HOME (verhindert FORBIDDEN_HOME_CWD unter systemd)."""
+    try:
+        home_real = Path.home().resolve()
+    except OSError:
+        home_real = Path("/home/simon")
+    candidates: list[Path] = []
+    if preferred_cwd:
+        candidates.append(Path(preferred_cwd))
+    candidates.append(Path(__file__).resolve().parent.parent)
+    candidates.append(Path(tempfile.gettempdir()))
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+            if resolved.is_dir() and resolved != home_real:
+                return str(resolved)
+        except OSError:
+            continue
+    return "/tmp"
+
+
+def _wakeup_clean_env() -> dict[str, str]:
+    """Entfernt eigene Pane-Variablen, damit herdr_chat.py nicht die fokussierte Pane als Absender übernimmt."""
+    env = dict(os.environ)
+    for key in ("HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID"):
+        env.pop(key, None)
+    return env
+
+
 def _wakeup(herdr: Any, pane_id: str, ready_timeout_s: float, work_timeout_s: float, poll_s: float,
-            replay_msg_ids: list[str] | None = None) -> dict[str, Any]:
+            replay_msg_ids: list[str] | None = None, *, cwd: str | None = None) -> dict[str, Any]:
     """Weckruf nach dem Kontowechsel: erst auf idle warten, Banner wegdrücken, dann über herdr_chat senden."""
     # Ein Fehler beim Beobachten ist getrennt vom Versand zu melden. Der Neustart ist zu diesem Zeitpunkt bereits
     # abgeschlossen, deshalb darf eine herdr-Störung hier nicht als gescheiterter Bounce erscheinen.
@@ -2469,16 +2741,40 @@ def _wakeup(herdr: Any, pane_id: str, ready_timeout_s: float, work_timeout_s: fl
         text = WAKEUP_TEXT
         if replay_msg_ids:
             text += " Abgebrochene Nachricht: " + ", ".join(replay_msg_ids) + "."
+        safe_cwd = _wakeup_safe_cwd(cwd)
         chat_bin = os.environ.get("HERDR_CHAT_BIN") or HERDR_CHAT_DEFAULT
         argv = ([sys.executable] if chat_bin.endswith(".py") else []) + [
-            chat_bin, "send", "--durable", "--art", "nachricht", "--betreff", WAKEUP_BETREFF, pane_id, text,
+            chat_bin,
+            "send",
+            "--durable",
+            "--art",
+            "nachricht",
+            "--betreff",
+            WAKEUP_BETREFF,
+            "--ignore-limit-guard",
+            "--sender-label",
+            WAKEUP_SENDER_LABEL,
+            "--worktree",
+            safe_cwd,
+            pane_id,
+            text,
         ]
         try:
-            sent = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+            sent = subprocess.run(
+                argv,
+                cwd=safe_cwd,
+                env=_wakeup_clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"wakeup_sent": False, "wakeup_status": f"send_failed: {exc}"}
         if sent.returncode != 0:
-            return {"wakeup_sent": False, "wakeup_status": f"send_failed: exit {sent.returncode}"}
+            err_line = next((ln.strip() for ln in (sent.stderr or "").splitlines() if ln.strip()), "")
+            detail = f" ({err_line[:120]})" if err_line else ""
+            return {"wakeup_sent": False, "wakeup_status": f"send_failed: exit {sent.returncode}{detail}"}
         sent_ok = True
 
         deadline = time.monotonic() + work_timeout_s
@@ -2520,6 +2816,19 @@ def _bounce_steps(herdr, root, plan, heal_result, exit_timeout_s, start_timeout_
             return {**plan, "status": "failed", "stage": "shell", "heal": heal_result, "foreground": names,
                     "recommended_action": "herdr-mutter-kind"}
         time.sleep(poll_s)
+
+    adapter = ADAPTERS.get(plan.get("provider") or "agy")
+    if adapter is not None:
+        try:
+            with switch_lock():
+                post_exit_heal = heal_locked(adapter)
+        except (CliError, OSError) as exc:
+            return {**plan, "status": "failed", "stage": "heal", "heal": heal_result, "error": str(exc),
+                    "recommended_action": "herdr-mutter-kind"}
+        if post_exit_heal == "unreadable":
+            return {**plan, "status": "failed", "stage": "heal", "heal": "unreadable",
+                    "recommended_action": "herdr-mutter-kind"}
+        heal_result = post_exit_heal
 
     try:
         restart_cmd = f"cd {_shell_quote(plan['cwd'])} && agy --conversation {_shell_quote(conv)}"
@@ -2911,7 +3220,7 @@ def _evaluate_auto_switch_decision(
         return _pct(acc, "weekly_pct")
 
     def _five_hour(acc: dict[str, Any]) -> int | float | None:
-        return _pct(acc, "five_hour_pct")
+        return _effective_five_hour_pct(_lane(acc))
 
     def _reset(acc: dict[str, Any]) -> float | None:
         return iso_to_epoch(_lane(acc).get("weekly_reset"))
@@ -3549,6 +3858,11 @@ def cmd_auto_switch(
             reactive_exhausted=False,
         )
         if prelim["action"] != "stay_healthy":
+            needs_live_probe = True
+        elif cache_age > LOW_QUOTA_MAX_CACHE_AGE_S and (
+            (prelim.get("active_five_hour_pct") is not None and prelim["active_five_hour_pct"] <= LOW_QUOTA_LIVE_PROBE_PCT)
+            or (prelim.get("active_weekly_pct") is not None and prelim["active_weekly_pct"] <= LOW_WEEKLY_LIVE_PROBE_PCT)
+        ):
             needs_live_probe = True
         elif not no_bounce and cache_age > AUTO_SWITCH_STALE_CACHE_MAX_AGE_S:
             if find_stale_panes(proc_root(), phase1_block.get("switch_epoch")):

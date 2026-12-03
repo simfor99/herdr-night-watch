@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,10 @@ def load(name, filename):
 
 
 WATCHER = load("guard_watcher", "herdr-night-watch.py")
+# Isolate unit tests from live headless agents running on the host machine.
+_EMPTY_PROC_DIR = tempfile.TemporaryDirectory()
+WATCHER.DEFAULT_PROC_ROOT = Path(_EMPTY_PROC_DIR.name)
+os.environ.pop("HERDR_NIGHT_WATCH_PROC_ROOT", None)
 FIRSTMATE = load("firstmate_guard", "firstmate_work_guard.py")
 
 
