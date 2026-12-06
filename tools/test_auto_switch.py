@@ -1557,13 +1557,9 @@ def test_p0_phase3_bounces_idle_architekt_and_human_tabs_while_protecting_drafts
         exit_pids={"w1:p1": 4101, "w1:p2": 4102, "w1:p3": 4103},
     )
 
-    # Direkter plan_bounce ohne allow_architekt/allow_human_tabs schützt manuell weiter
-    assert "protected_architekt_tab" in la.plan_bounce(
-        world.env.adapter, "w1:p1", herdr, proc=world.proc
-    )["blockers"]
-    assert "protected_human_tab" in la.plan_bounce(
-        world.env.adapter, "w1:p2", herdr, proc=world.proc
-    )["blockers"]
+    # Generell keine Namens-Unantastbarkeit mehr — weder direkt in plan_bounce noch im Auto-Switch.
+    assert la.plan_bounce(world.env.adapter, "w1:p1", herdr, proc=world.proc)["blockers"] == []
+    assert la.plan_bounce(world.env.adapter, "w1:p2", herdr, proc=world.proc)["blockers"] == []
 
     out = json.loads(la.cmd_auto_switch(world.env.adapter, as_json=True, max_bounces=4, quiet_recheck=0.0, herdr=herdr))
     by_pane = {b["pane_id"]: b for b in out["bounces"]}
@@ -2024,7 +2020,6 @@ def test_quota_reached_rescues_stale_pane_with_idle_schedule_timer_and_blocks_re
         source="auto_switch",
         allow_default_model=True,
         allow_large_db=True,
-        allow_architekt=True,
     )
     assert "active_statusline" in plan_p2["blockers"]
 
@@ -2067,7 +2062,6 @@ def test_switch_epoch_bounces_idle_timer_only_pane_with_timer_wakeup_and_blocks_
         reason="switch_epoch",
         allow_default_model=True,
         allow_large_db=True,
-        allow_architekt=True,
     )
     assert "active_statusline" in plan_p2["blockers"]
 
@@ -2170,8 +2164,8 @@ def test_autoswitch_text_output_reports_skipped_bounce_reasons():
         "cooldown_remaining_s": 0.0,
         "quota_sync_error": None,
         "bounces": [
-            {"pane_id": "w1:p1", "status": "skipped", "blockers": ["protected_human_tab"]},
-            {"pane_id": "w1:p2", "status": "skipped", "blockers": ["protected_human_tab"]},
+            {"pane_id": "w1:p1", "status": "skipped", "blockers": ["pane_focused"]},
+            {"pane_id": "w1:p2", "status": "skipped", "blockers": ["pane_focused"]},
             {"pane_id": "w1:p3", "status": "skipped", "blockers": ["active_statusline"]},
         ],
         "bounce_summary": {"enabled": True, "stale_count": 3, "executed": 0},
@@ -2179,7 +2173,7 @@ def test_autoswitch_text_output_reports_skipped_bounce_reasons():
     text = la._format_autoswitch_result(res, as_json=False)
     assert text == (
         "Auto-Switch: stay_healthy (aktiv: acc1). "
-        "Bounces: 0/3 (übersprungen: 2x protected_human_tab, 1x active_statusline)."
+        "Bounces: 0/3 (übersprungen: 2x pane_focused, 1x active_statusline)."
     )
 
 
@@ -2333,3 +2327,108 @@ def test_autoswitch_timer_units_uses_1s_accuracy_for_30s_interval(env):
     assert "AccuracySec=1s" in short_timer
     assert "OnUnitActiveSec=60s" in long_timer
     assert "AccuracySec=5s" in long_timer
+
+
+def test_phase3_orders_bounces_by_hugo_role_profile_without_untouchability(world, fake_chat, tmp_path, monkeypatch):
+    """Hugo-Rollen bestimmen die Wechsel-Reihenfolge (default -> architect -> c1_mother), nie Unantastbarkeit;
+    quota_reached springt unabhängig von der Rolle immer vor switch_epoch."""
+    _p0_switch_world(world)
+    cls_file = tmp_path / "role-classifications.json"
+    cls_file.write_text(
+        json.dumps(
+            {
+                "schema": "role-classifications-v1",
+                "classifications": {
+                    "proj-architekt": {"profile": "standing_or_parallel_architect", "source": "self"},
+                    "design-studio": {"profile": "default_session", "source": "self"},
+                },
+                "pending_gates": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    rot_file = tmp_path / "session-rotation.json"
+    rot_file.write_text(
+        json.dumps(
+            {
+                "role_profile_overrides": {"sherlock": "c1_mother", "spock": "c1_mother"},
+                "role_profile_override_families": ["sherlock", "spock"],
+                # Auch wenn session-rotation.json noch legacy protected_roles führt, gibt es im
+                # Kontowechsel generell keine Unantastbarkeit.
+                "protected_roles": ["design studio", "marketing-gott"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LLM_ACCOUNT_ROLE_CLASSIFICATIONS_PATH", str(cls_file))
+    monkeypatch.setenv("LLM_ACCOUNT_ROTATION_CONFIG_PATH", str(rot_file))
+
+    # Absichtlich umgekehrte start_epoch-Reihenfolge: c1_mother ältestes, default_session jüngstes!
+    # Plus zweites default_session-Pane (w1:p5, älter als w1:p3) für Tie-Break innerhalb derselben Rolle.
+    add_agy(world.proc, 4101, "w1:p1", conv=_conv_uuid(1), model=MODEL, start_epoch=BTIME + 100, cwd=world.cwd)
+    add_agy(world.proc, 4102, "w1:p2", conv=_conv_uuid(2), model=MODEL, start_epoch=BTIME + 200, cwd=world.cwd)
+    add_agy(world.proc, 4103, "w1:p3", conv=_conv_uuid(3), model=MODEL, start_epoch=BTIME + 300, cwd=world.cwd)
+    add_agy(world.proc, 4104, "w1:p4", conv=_conv_uuid(4), model=MODEL, start_epoch=BTIME + 400, cwd=world.cwd)
+    add_agy(world.proc, 4105, "w1:p5", conv=_conv_uuid(5), model=MODEL, start_epoch=BTIME + 250, cwd=world.cwd)
+
+    quota_screen = "Individual quota reached. Resets in 4h.\n" + EMPTY_SCREEN
+    panes = [
+        {**pane(pane_id="w1:p1", conv=_conv_uuid(1), status="idle"), "tab_id": "t-mother", "focused": False},
+        {**pane(pane_id="w1:p2", conv=_conv_uuid(2), status="idle"), "tab_id": "t-arch", "focused": False},
+        {**pane(pane_id="w1:p3", conv=_conv_uuid(3), status="idle"), "tab_id": "t-default", "focused": False},
+        {**pane(pane_id="w1:p4", conv=_conv_uuid(4), status="idle"), "tab_id": "t-quota", "focused": False},
+        {**pane(pane_id="w1:p5", conv=_conv_uuid(5), status="idle"), "tab_id": "t-default-older", "focused": False},
+    ]
+    labels = {
+        "t-mother": "sherlock (Gen 11)",
+        "t-arch": "proj-architekt (Gen 4)",
+        "t-default": "design studio",
+        "t-quota": "spock-512 (Gen 6)",
+        "t-default-older": "bauer-2",
+    }
+    herdr = _make_p0_herdr(
+        world,
+        panes,
+        labels,
+        screens={"w1:p4": quota_screen},
+        exit_pids={"w1:p1": 4101, "w1:p2": 4102, "w1:p3": 4103, "w1:p4": 4104, "w1:p5": 4105},
+    )
+
+    # 1) Dry-Run über alle 5 Panes: quota_reached (w1:p4) -> default (w1:p5 älter vor w1:p3) -> architect -> c1_mother.
+    out_dry = json.loads(
+        la.cmd_auto_switch(world.env.adapter, as_json=True, dry_run=True, max_bounces=5, quiet_recheck=0.0, herdr=herdr)
+    )
+    assert [b["pane_id"] for b in out_dry["bounces"]] == ["w1:p4", "w1:p5", "w1:p3", "w1:p2", "w1:p1"]
+    assert all(
+        b["status"] == "planned" and not any("protected" in bl for bl in b["blockers"])
+        for b in out_dry["bounces"]
+    )
+
+    # 2) Echter Switch + Phase-3-Bounces für alle Rollenprofile + Tie-Break ohne Unantastbarkeit.
+    import shutil
+    shutil.rmtree(world.proc / "4104")
+    herdr_roles = _make_p0_herdr(
+        world,
+        [panes[0], panes[1], panes[2], panes[4]],
+        labels,
+        exit_pids={"w1:p1": 4101, "w1:p2": 4102, "w1:p3": 4103, "w1:p5": 4105},
+    )
+    out_live = json.loads(
+        la.cmd_auto_switch(world.env.adapter, as_json=True, max_bounces=5, quiet_recheck=0.0, herdr=herdr_roles)
+    )
+    assert [b["pane_id"] for b in out_live["bounces"]] == ["w1:p5", "w1:p3", "w1:p2", "w1:p1"]
+    assert all(b["status"] == "ok" for b in out_live["bounces"])
+
+
+def test_phase3_degrades_gracefully_with_role_map_error_on_corrupt_hugo_file(world, tmp_path, monkeypatch):
+    """Defekte Hugo-Klassifizierungsdatei bricht Phase 3 nicht ab, meldet aber role_map_error sichtbar."""
+    _p0_switch_world(world)
+    bad_cls = tmp_path / "role-classifications.json"
+    bad_cls.write_text("{kaputt", encoding="utf-8")
+    monkeypatch.setenv("LLM_ACCOUNT_ROLE_CLASSIFICATIONS_PATH", str(bad_cls))
+    add_agy(world.proc, 4101, "w1:p1", conv=_conv_uuid(1), model=MODEL, start_epoch=BTIME + 100, cwd=world.cwd)
+    panes = [{**pane(pane_id="w1:p1", conv=_conv_uuid(1), status="idle"), "tab_id": "t1", "focused": False}]
+    herdr = _make_p0_herdr(world, panes, {"t1": "bauer-1"}, exit_pids={"w1:p1": 4101})
+    out = json.loads(la.cmd_auto_switch(world.env.adapter, as_json=True, max_bounces=2, quiet_recheck=0.0, herdr=herdr))
+    assert out["bounces"][0]["status"] == "ok"
+    assert out["bounce_summary"]["role_map_error"] == "role_classifications_unreadable"

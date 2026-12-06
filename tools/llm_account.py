@@ -62,6 +62,8 @@ USAGE_TIMEOUT_S = 12
 DEFAULT_AGY_BIN = str(Path.home() / ".local" / "bin" / "agy")
 DEFAULT_STATE_DIR = "~/.local/state/llm-accounts"
 DEFAULT_SWITCH_DELTAS_FILE = "~/.local/state/mothr/agy-account-switch-deltas.jsonl"
+DEFAULT_ROLE_CLASSIFICATIONS_FILE = "~/.local/state/mothr/role-classifications.json"
+DEFAULT_ROTATION_CONFIG_FILE = "~/projects/mothr/config/session-rotation.json"
 DEFAULT_LIVE_HOME = "~"
 DEFAULT_PROC_ROOT = "/proc"
 DEFAULT_UNIT_DIR = "~/.config/systemd/user"
@@ -662,16 +664,20 @@ def switch_lock() -> Iterator[None]:
 # ---------------------------------------------------------------------------
 
 
-def _read_json_nofollow(path: Path) -> dict[str, Any] | None:
-    """Liest JSON strikt über O_NOFOLLOW + O_NONBLOCK + S_ISREG.
+MAX_JSON_FILE_BYTES = 2 * 1024 * 1024
 
-    Verweigert Symlinks, Nicht-Dateien und defektes JSON; O_NONBLOCK verhindert Blockade an einer FIFO,
-    die statt einer regulären Datei gelegt wurde (die S_ISREG-Prüfung verwirft sie dann fail-closed).
+
+def _read_json_nofollow(path: Path) -> dict[str, Any] | None:
+    """Liest JSON strikt über O_NOFOLLOW + O_NONBLOCK + S_ISREG + Größenlimit.
+
+    Verweigert Symlinks, Nicht-Dateien, übergroße Dateien und defektes JSON; O_NONBLOCK verhindert
+    Blockade an einer FIFO, die statt einer regulären Datei gelegt wurde (S_ISREG verwirft sie fail-closed).
     """
     fd = -1
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_JSON_FILE_BYTES:
             return None
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             fd = -1
@@ -1827,11 +1833,36 @@ AGY_UNSUBMITTED_ATTACHMENT_RE = re.compile(
     r"(?:📎[^\n]*\battached\b|\[(?:Image|Media|Attachment|File)\s*#\d+\]|\buploaded_media_\d+\b)",
     re.IGNORECASE,
 )
-PROTECTED_TAB_PREFIXES = ("vermarkter", "design studio", "architekt", "senior-architekt", "eskalations-architekt")
-# AUTH-HEAL-1a / Auto-Switch: manuelle switch_epoch-Aufrufe schützen human/architekt-Tabs weiter;
-# im automatischen Kontowechsel und bei auth_401/quota_reached wechseln auch vermarkter & design studio.
-HUMAN_PROTECTED_TAB_PREFIXES = ("vermarkter", "design studio")
-ARCHITEKT_TAB_PREFIXES = ("architekt", "senior-architekt", "eskalations-architekt")
+# Hugo-Rollenmodell (`role-classifications-v1` + `session-rotation.json`):
+# Generell keine Unantastbarkeit nach Tab- oder Pane-Namen; die Rolle bestimmt nur die Wechsel-Reihenfolge.
+ROLE_CLASSIFICATIONS_SCHEMA = "role-classifications-v1"
+HUGO_VALID_PROFILES = frozenset({
+    "c1_mother",
+    "c2_mother",
+    "mother",
+    "standing_or_parallel_architect",
+    "default_session",
+    "direct_chat",
+})
+ROLE_BOUNCE_PRIORITY: dict[str, int] = {
+    "default_session": 0,
+    "standing_or_parallel_architect": 1,
+    "c1_mother": 2,
+    "c2_mother": 2,
+    "mother": 2,
+    "direct_chat": 2,
+}
+_ROLE_GEN_RE = re.compile(
+    r"[\(\[\{]\s*gen(?:eration)?\.?\s*\d+\s*[\)\]\}]|(?:(?<=_)|\b)gen(?:eration)?\.?\s*\d+(?:(?=_)|\b)",
+    re.IGNORECASE,
+)
+_ROLE_ABGELOEST_RE = re.compile(r"[\(\[\{]\s*abgel[oö]st\s*[\)\]\}]", re.IGNORECASE)
+_ROLE_WORKSPACE_PREFIX_RE = re.compile(r"\s*[›»]\s*|\s+>\s+")
+_ROLE_SAFE_STEM_RE = re.compile(r"[^a-z0-9_-]+")
+_ROLE_MULTI_DASH_RE = re.compile(r"-{2,}")
+_ROLE_RESERVED_STEMS = frozenset({"gen", "nr1", "simon", "unassigned", "unknown"})
+_ROLE_UMLAUT_TRANS = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
+MAX_ROLE_LABEL_CHARS = 256
 BOUNCE_REASONS = ("switch_epoch", "auth_401", "quota_reached", "manual")
 QUOTA_SNAPSHOT_FILE = "quotas.json"
 QUOTA_MAX_AGE_S = 300.0
@@ -1910,23 +1941,118 @@ class HerdrCli:
         self._run("pane", "send-keys", pane_id, key)
 
 
-def protected_tab(label: str | None) -> bool:
-    if not label:
-        return False
-    normalized = re.sub(r"^\W+", "", label).strip().lower()
-    return any(normalized.startswith(prefix) for prefix in PROTECTED_TAB_PREFIXES)
+def canonical_role_stem(raw: Any) -> str:
+    """Stabiler Hugo-Rollenstamm aus Tab-Label/Rollenname (identisch zu mothr role_classification_gate)."""
+    text = raw if isinstance(raw, str) else str(raw or "")
+    if len(text) > MAX_ROLE_LABEL_CHARS:
+        return ""
+    text = text.strip()
+    if not text:
+        return ""
+    text = text.split("__", 1)[1] if "__" in text else text
+    text = _ROLE_ABGELOEST_RE.sub(" ", _ROLE_GEN_RE.sub(" ", _ROLE_WORKSPACE_PREFIX_RE.split(text)[-1]))
+    norm = " ".join(text.lower().translate(_ROLE_UMLAUT_TRANS).replace("_", " ").replace("-", " ").split())
+    stem = _ROLE_MULTI_DASH_RE.sub("-", _ROLE_SAFE_STEM_RE.sub("-", norm.replace(" ", "-"))).strip("-_")
+    if not stem or len(stem) > 64 or not re.search(r"[a-z]", stem) or stem in _ROLE_RESERVED_STEMS:
+        return ""
+    return stem
 
 
-def _tab_name(label: str | None) -> str:
-    return re.sub(r"^\W+", "", label or "").strip().lower()
+def _role_classifications_path() -> Path | None:
+    override = os.environ.get("LLM_ACCOUNT_ROLE_CLASSIFICATIONS_PATH")
+    if override is not None:
+        text = override.strip()
+        return Path(text).expanduser() if text else None
+    if os.environ.get("PYTEST_CURRENT_TEST", "").strip():
+        return None
+    return Path(DEFAULT_ROLE_CLASSIFICATIONS_FILE).expanduser()
 
 
-def human_protected_tab(label: str | None) -> bool:
-    return any(_tab_name(label).startswith(p) for p in HUMAN_PROTECTED_TAB_PREFIXES)
+def _rotation_config_path() -> Path | None:
+    override = os.environ.get("LLM_ACCOUNT_ROTATION_CONFIG_PATH")
+    if override is not None:
+        text = override.strip()
+        return Path(text).expanduser() if text else None
+    if os.environ.get("PYTEST_CURRENT_TEST", "").strip():
+        return None
+    return Path(DEFAULT_ROTATION_CONFIG_FILE).expanduser()
 
 
-def architekt_tab(label: str | None) -> bool:
-    return any(_tab_name(label).startswith(p) for p in ARCHITEKT_TAB_PREFIXES)
+def _load_hugo_role_maps_checked() -> tuple[tuple[dict[str, str], dict[str, str], tuple[str, ...]], str | None]:
+    """Liest Hugo-Klassifizierungen + optionale Rotation-Overrides fail-soft inkl. Fehlerhinweis."""
+    classifications: dict[str, str] = {}
+    overrides: dict[str, str] = {}
+    families: list[str] = []
+    errors: list[str] = []
+    try:
+        cls_path = _role_classifications_path()
+        if cls_path is not None and os.path.lexists(cls_path):
+            doc = _read_json_nofollow(cls_path)
+            if not isinstance(doc, dict):
+                errors.append("role_classifications_unreadable")
+            elif doc.get("schema") != ROLE_CLASSIFICATIONS_SCHEMA or not isinstance(doc.get("classifications"), dict):
+                errors.append("role_classifications_bad_schema")
+            else:
+                for stem, entry in doc["classifications"].items():
+                    if not isinstance(stem, str) or not isinstance(entry, dict):
+                        continue
+                    prof = entry.get("profile")
+                    if isinstance(prof, str) and prof in HUGO_VALID_PROFILES:
+                        classifications[canonical_role_stem(stem) or stem] = prof
+        rot_path = _rotation_config_path()
+        if rot_path is not None and os.path.lexists(rot_path):
+            rot_doc = _read_json_nofollow(rot_path)
+            if not isinstance(rot_doc, dict):
+                errors.append("rotation_config_unreadable")
+            else:
+                raw_ov = rot_doc.get("role_profile_overrides")
+                if isinstance(raw_ov, dict):
+                    for stem, prof in raw_ov.items():
+                        if isinstance(stem, str) and isinstance(prof, str) and prof in HUGO_VALID_PROFILES:
+                            overrides[canonical_role_stem(stem) or stem] = prof
+                raw_fam = rot_doc.get("role_profile_override_families")
+                if isinstance(raw_fam, list):
+                    for fam in raw_fam:
+                        if isinstance(fam, str):
+                            c_fam = canonical_role_stem(fam)
+                            if c_fam:
+                                families.append(c_fam)
+    except Exception as exc:
+        errors.append(f"role_map_load_error:{type(exc).__name__}")
+    return (classifications, overrides, tuple(families)), ("; ".join(errors) if errors else None)
+
+
+def _load_hugo_role_maps() -> tuple[dict[str, str], dict[str, str], tuple[str, ...]]:
+    """Liest Hugo-Klassifizierungen + optionale Rotation-Overrides fail-soft (kein Crash bei fehlender Datei)."""
+    maps, _err = _load_hugo_role_maps_checked()
+    return maps
+
+
+def resolve_role_profile(
+    label: str | None,
+    *,
+    role_maps: tuple[dict[str, str], dict[str, str], tuple[str, ...]] | None = None,
+) -> tuple[str, str]:
+    """Ordnet ein Tab-Label über Hugos Rollenstamm einem Profil zu (Fallback: default_session, nie unantastbar)."""
+    stem = canonical_role_stem(label)
+    if not stem:
+        return "", "default_session"
+    classifications, overrides, families = role_maps if role_maps is not None else _load_hugo_role_maps()
+    # Vorrang wie in mothr: Konfiguration (role_profile_overrides + Familien) schlägt Selbstklassifizierung/Fallback.
+    if stem in overrides:
+        return stem, overrides[stem]
+    for fam in families:
+        if stem == fam or stem.startswith(f"{fam}-") or stem.startswith(f"{fam}_"):
+            if fam in overrides:
+                return stem, overrides[fam]
+    if stem in classifications:
+        return stem, classifications[stem]
+    return stem, "default_session"
+
+
+def role_bounce_priority(profile: str) -> int:
+    """Wechsel-Reihenfolge nach Rolle: erst default_session (0), dann Architekten (1), zuletzt Mütter/Direct (2)."""
+    return ROLE_BOUNCE_PRIORITY.get(profile, 0)
 
 
 def focus_blockers(pane: dict[str, Any], allow_focused: bool) -> list[str]:
@@ -2145,9 +2271,8 @@ def _is_focused_clean_idle(
     active_descendants: list[dict[str, Any]],
     *,
     allow_idle_tasks: bool = False,
-    allow_human_tabs: bool = False,
 ) -> bool:
-    """Prüft, ob eine fokussierte Pane ruhig und entwurfsfrei ist."""
+    """Prüft, ob eine fokussierte Pane ruhig und entwurfsfrei ist (keine Unantastbarkeit nach Tab-Name)."""
     status_busy = statusline_active_turn(screen) if allow_idle_tasks else statusline_active(screen)
     return (
         status in READY_PANE_STATUSES
@@ -2155,7 +2280,6 @@ def _is_focused_clean_idle(
         and not status_busy
         and not active_descendants
         and label is not None
-        and (allow_human_tabs or not human_protected_tab(label))
     )
 
 
@@ -2503,18 +2627,12 @@ def guard_blockers(
     reason: str,
     allow_focused: bool,
     source: str | None,
-    allow_architekt: bool = False,
-    allow_human_tabs: bool = False,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Gemeinsame Sieben-Bedingungen-Prüfung für Dry-Run, --yes und die Frischprüfung vor /exit."""
+    """Gemeinsame Vorbedingungen für Dry-Run, --yes und Frischprüfung vor /exit (ohne Namens-Unantastbarkeit)."""
     blockers: list[str] = []
-    # None heißt: Tab-Beschriftung nicht lesbar. Das ist kein Freibrief, sondern unbekannter Schutz (fail-closed).
+    # None heißt: Tab-Beschriftung nicht lesbar (fail-closed: Tab-Zustand unbekannt).
     if label is None:
         blockers.append("tab_schutz_unbekannt")
-    if human_protected_tab(label) and not allow_human_tabs and reason not in {"auth_401", "quota_reached"}:
-        blockers.append("protected_human_tab")
-    elif architekt_tab(label) and not allow_architekt and reason not in {"auth_401", "quota_reached"}:
-        blockers.append("protected_architekt_tab")
     if reason in {"auth_401", "quota_reached"} and not source:
         blockers.append("zielbindung_quelle_fehlt")
     if reason == "auth_401" and not auth_401_evidence(screen):
@@ -2638,8 +2756,7 @@ def plan_bounce(
     replay_msg_ids: list[str] | None = None,
     allow_default_model: bool = False,
     allow_large_db: bool = False,
-    allow_architekt: bool = False,
-    allow_human_tabs: bool = False,
+    role_maps: tuple[dict[str, str], dict[str, str], tuple[str, ...]] | None = None,
 ) -> dict[str, Any]:
     if reason not in BOUNCE_REASONS:
         raise CliError(f"Unbekannter --reason {reason!r}; erlaubt: {', '.join(BOUNCE_REASONS)}.", 2)
@@ -2696,6 +2813,7 @@ def plan_bounce(
 
     tab_id = pane.get("tab_id") or rec["tab_id"]
     label = herdr.tab_label(tab_id) if tab_id else None
+    role_stem, role_profile = resolve_role_profile(label, role_maps=role_maps)
     screen = herdr.screen_text(pane_id)
     screen_sha256 = _screen_sha256(screen)
     draft = composer_draft(screen)
@@ -2703,7 +2821,6 @@ def plan_bounce(
     guard, details = guard_blockers(
         adapter, pane, root=root, pid=rec["pid"], conversation=conv if conv_ok else None, label=label,
         screen=screen, switch_epoch=switch_epoch, reason=reason, allow_focused=allow_focused, source=source,
-        allow_architekt=allow_architekt, allow_human_tabs=allow_human_tabs,
     )
     blockers += guard
     if (
@@ -2727,7 +2844,8 @@ def plan_bounce(
         "pane_id": pane_id,
         "tab_id": tab_id,
         "tab_label": label,
-        "protected_human_tab": human_protected_tab(label),
+        "role_stem": role_stem,
+        "role_profile": role_profile,
         "reason": reason,
         "source": source,
         "allow_focused": allow_focused,
@@ -2735,8 +2853,6 @@ def plan_bounce(
         "screen_sha256": screen_sha256,
         "allow_default_model": allow_default_model,
         "allow_large_db": allow_large_db,
-        "allow_architekt": allow_architekt,
-        "allow_human_tabs": allow_human_tabs,
         "replay_msg_ids": replay_ids,
         "focused": pane.get("focused"),
         "active_descendants": details["active_descendants"],
@@ -2850,8 +2966,6 @@ def _fresh_blockers(adapter: AgyAdapter, plan: dict[str, Any], herdr: Any, root:
         adapter, pane, root=root, pid=plan["pid"], conversation=plan["conversation_id"], label=fresh_label,
         screen=screen, switch_epoch=plan["switch_epoch"], reason=plan["reason"],
         allow_focused=plan["allow_focused"], source=plan["source"],
-        allow_architekt=bool(plan.get("allow_architekt", False)),
-        allow_human_tabs=bool(plan.get("allow_human_tabs", False)),
     )
     blockers += guard
     expected_sha = plan.get("expected_focused_screen_sha256")
@@ -2863,7 +2977,6 @@ def _fresh_blockers(adapter: AgyAdapter, plan: dict[str, Any], herdr: Any, root:
                 screen,
                 fresh_label,
                 _details["active_descendants"],
-                allow_human_tabs=bool(plan.get("allow_human_tabs", False)),
             )
             _focused_idle_settled(
                 plan["pane_id"],
@@ -3714,7 +3827,9 @@ def _run_autoswitch_phase3_bounces(
         def _remaining_s() -> float:
             return AUTO_SWITCH_WALLCLOCK_BUDGET_S - (time.monotonic() - run_started)
 
-        candidates: list[tuple[int, float, int, dict[str, Any], str, str]] = []
+        role_maps, role_map_error = _load_hugo_role_maps_checked()
+        tab_labels: dict[str, str | None] = {}
+        candidates: list[tuple[int, int, float, int, dict[str, Any], str, str]] = []
         for stale in sorted_panes:
             pane_id = stale.get("pane_id")
             if not pane_id:
@@ -3734,18 +3849,28 @@ def _run_autoswitch_phase3_bounces(
                 priority, detected_reason = 1, "auth_401"
             else:
                 priority, detected_reason = 2, "switch_epoch"
+            pane_info_cand = panes_by_id.get(pane_id)
+            cand_tab_id = (pane_info_cand or {}).get("tab_id") or stale.get("tab_id")
+            if cand_tab_id and cand_tab_id not in tab_labels:
+                try:
+                    tab_labels[cand_tab_id] = herdr_cli.tab_label(cand_tab_id)
+                except Exception:
+                    tab_labels[cand_tab_id] = None
+            cand_label = tab_labels.get(cand_tab_id) if cand_tab_id else None
+            _cand_stem, cand_profile = resolve_role_profile(cand_label, role_maps=role_maps)
             candidates.append((
                 priority,
+                role_bounce_priority(cand_profile),
                 float(stale.get("start_epoch") or 0.0),
                 int(stale.get("pid") or 0),
                 stale,
                 screen,
                 detected_reason,
             ))
-        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
         proc = proc_root()
-        for _prio, _start, _pid, stale, screen, detected_reason in (candidates if stopped_reason is None else ()):
+        for _prio, _rprio, _start, _pid, stale, screen, detected_reason in (candidates if stopped_reason is None else ()):
             if not dry_run and max_bounces > 0 and executed >= max_bounces:
                 stopped_reason = "max_bounces_reached"
                 break
@@ -3772,7 +3897,6 @@ def _run_autoswitch_phase3_bounces(
                             label,
                             find_active_descendants(proc, int(stale["pid"])),
                             allow_idle_tasks=(detected_reason in {"quota_reached", "auth_401"}),
-                            allow_human_tabs=True,
                         )
                         if not is_clean_idle:
                             _focused_idle_settled(
@@ -3805,8 +3929,7 @@ def _run_autoswitch_phase3_bounces(
                     source=plan_source,
                     allow_default_model=True,
                     allow_large_db=True,
-                    allow_architekt=True,
-                    allow_human_tabs=True,
+                    role_maps=role_maps,
                 )
             except CliError as exc:
                 bounces.append({"pane_id": pane_id, "pid": stale.get("pid"), "status": "error", "error": str(exc)})
@@ -3905,13 +4028,16 @@ def _run_autoswitch_phase3_bounces(
             with contextlib.suppress(OSError):
                 os.close(bounce_lock_fd)
 
-    return bounces, {
+    summary: dict[str, Any] = {
         "enabled": True,
         "stale_count": len(sorted_panes),
         "executed": executed,
         "skipped_reason": None,
         "stopped_reason": stopped_reason,
     }
+    if role_map_error is not None:
+        summary["role_map_error"] = role_map_error
+    return bounces, summary
 
 
 def _summarize_skipped_bounces(bounces: list[dict[str, Any]]) -> str:
