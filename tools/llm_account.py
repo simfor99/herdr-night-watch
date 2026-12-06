@@ -1792,6 +1792,9 @@ HERDR_CHAT_DEFAULT = str(
 WAKEUP_BETREFF = "Konto-Wechsel abgeschlossen: Arbeit fortsetzen"
 WAKEUP_TEXT = ("Konto-Wechsel abgeschlossen — bitte unterbrochene Arbeit fortsetzen "
                "und ungelesene Briefkasten-Nachrichten abarbeiten.")
+WAKEUP_TIMER_TEXT = ("Konto-Wechsel abgeschlossen — die Sitzung wurde auf das aktive Konto neu gestartet "
+                     "(laufender In-Process-Timer wurde dabei beendet). Bitte ggf. Timer/Beobachtung prüfen "
+                     "und ausstehende Arbeit fortsetzen.")
 WAKEUP_SENDER_LABEL = "Briefkasten › llm-account"
 WAKEUP_BANNER = "esc to dismiss"
 WAKEUP_READY_TIMEOUT_S = 20.0
@@ -1827,13 +1830,27 @@ ANTI_LOOP_STATE_FILE = "bounce-state.json"
 ANTI_LOOP_LOCK_FILE = "bounce-state.lock"
 QUIET_RECHECK_S = 5.0
 HARNESS_INFRA_NAMES = frozenset({"mcp", "language_server", "statusline.sh"})
-ACTIVE_STATUS_RE = re.compile(r"esc to interrupt|\b[1-9]\d* task\(s\)|\brunning\b", re.IGNORECASE)
+ACTIVE_TURN_RE = re.compile(r"esc to (?:interrupt|cancel)", re.IGNORECASE)
+ACTIVE_STATUS_RE = re.compile(r"esc to (?:interrupt|cancel)|\b[1-9]\d* task\(s\)|\brunning\b", re.IGNORECASE)
+TASK_COUNT_RE = re.compile(r"\b[1-9]\d* task\(s\)", re.IGNORECASE)
+AGY_IDLE_SHORTCUTS_RE = re.compile(r"\?\s+for shortcuts\b", re.IGNORECASE)
+AGY_TASK_ENTRY_RE = re.compile(r"^\s*●\s+\[\d{2}:\d{2}:\d{2}\]\s+(.*)$")
+AGY_RUNNING_TOOL_RE = re.compile(r"^\s*●\s+Running\b", re.IGNORECASE)
+AGY_TIMER_ONLY_TASK_RE = re.compile(r"\b(?:timer|cron|schedule)\b", re.IGNORECASE)
+AGY_CRON_STEP_RE = re.compile(r"\*/\d+")
 AUTH_401_RE = re.compile(
     r"\b(?:HTTP[/\s]*401|status(?:\s+code)?[:=\s]+401|error[:\s]+401|401\s+Unauthorized)\b"
     r"|UNAUTHENTICATED|invalid_grant|Unauthorized",
     re.IGNORECASE,
 )
-QUOTA_REACHED_RE = re.compile(r"Individual quota reached", re.IGNORECASE)
+PRIMARY_QUOTA_REACHED_RE = re.compile(
+    r"Individual quota reached|Model quota limit exceeded",
+    re.IGNORECASE,
+)
+QUOTA_REACHED_RE = re.compile(
+    r"Individual quota reached|Third-party quota reached|Model quota limit exceeded",
+    re.IGNORECASE,
+)
 REPLAY_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,80}")
 BRIEFKASTEN_DEFAULT = "~/.local/state/herdr/briefkasten"
 
@@ -2004,6 +2021,39 @@ def statusline_active(screen: str) -> bool:
     return any(ACTIVE_STATUS_RE.search(line) for line in tail)
 
 
+def statusline_active_turn(screen: str) -> bool:
+    """Harte Aktivitätsanzeige eines laufenden Turns (`esc to interrupt` / `esc to cancel`)."""
+    tail = [line for line in screen.splitlines() if line.strip()][-3:]
+    return any(ACTIVE_TURN_RE.search(line) for line in tail)
+
+
+def is_idle_timer_only_statusline(screen: str) -> bool:
+    """Erkennt fail-closed reine Leerlauf-Timer (`? for shortcuts ... N task(s)` + nur Timer/Cron-Einträge)."""
+    non_empty = [line for line in screen.splitlines() if line.strip()]
+    tail = non_empty[-3:]
+    if any(ACTIVE_TURN_RE.search(line) for line in tail):
+        return False
+    if not any(AGY_IDLE_SHORTCUTS_RE.search(line) and TASK_COUNT_RE.search(line) for line in tail):
+        return False
+    window = non_empty[-15:]
+    if any(AGY_RUNNING_TOOL_RE.search(line) for line in window):
+        return False
+    entries: list[str] = []
+    for line in window:
+        match = AGY_TASK_ENTRY_RE.match(line)
+        if match:
+            entries.append(match.group(1).strip())
+    if not entries:
+        return False
+    for payload in entries:
+        cleaned = AGY_CRON_STEP_RE.sub("", payload)
+        if any(ch in cleaned for ch in ("/", ";", "|", "&", "$", "`")):
+            return False
+        if not AGY_TIMER_ONLY_TASK_RE.search(payload):
+            return False
+    return True
+
+
 def _load_anti_loop_state() -> dict[str, Any]:
     """Liest den Cooldown-Zustand über O_NOFOLLOW + O_NONBLOCK; ein fehlendes State-Verzeichnis ist leer."""
     path = state_dir() / ANTI_LOOP_STATE_FILE
@@ -2082,12 +2132,15 @@ def _is_focused_clean_idle(
     screen: str,
     label: str | None,
     active_descendants: list[dict[str, Any]],
+    *,
+    allow_idle_tasks: bool = False,
 ) -> bool:
     """Prüft, ob eine fokussierte Pane ruhig, entwurfsfrei und nicht menschlich geschützt ist."""
+    status_busy = statusline_active_turn(screen) if allow_idle_tasks else statusline_active(screen)
     return (
         status in READY_PANE_STATUSES
         and composer_draft(screen) is False
-        and not statusline_active(screen)
+        and not status_busy
         and not active_descendants
         and label is not None
         and not human_protected_tab(label)
@@ -2279,9 +2332,15 @@ def auth_401_evidence(screen: str) -> bool:
     return any(AUTH_401_RE.search(line) for line in tail)
 
 
+def primary_quota_reached_evidence(screen: str) -> bool:
+    """Prüft die letzten 20 nicht-leeren Zeilen auf primäre AGY-Kontosperren (ohne Third-Party-Lane)."""
+    tail = [line for line in screen.splitlines() if line.strip()][-20:]
+    return any(PRIMARY_QUOTA_REACHED_RE.search(line) for line in tail)
+
+
 def quota_reached_evidence(screen: str) -> bool:
-    """Prüft die letzten 15 nicht-leeren Zeilen analog auth_401_evidence auf Individual quota reached."""
-    tail = [line for line in screen.splitlines() if line.strip()][-15:]
+    """Prüft die letzten 20 nicht-leeren Zeilen auf AGY-Quota-Sperren (Individual, Third-Party, Model)."""
+    tail = [line for line in screen.splitlines() if line.strip()][-20:]
     return any(QUOTA_REACHED_RE.search(line) for line in tail)
 
 
@@ -2329,15 +2388,29 @@ def guard_blockers(
     descendants = find_active_descendants(root, pid)
     if descendants:
         blockers.append("active_or_hung_descendant")
+    timer_only_idle = False
     if statusline_active(screen):
-        blockers.append("active_statusline")
+        if statusline_active_turn(screen):
+            blockers.append("active_statusline")
+        elif reason in {"quota_reached", "auth_401"} and not descendants:
+            # Auf totem/erschöpftem Konto laufen In-Process-Timer nur weiter gegen HTTP 429/401.
+            timer_only_idle = True
+        elif reason == "switch_epoch" and not descendants and is_idle_timer_only_statusline(screen):
+            # Reiner Leerlauf-Timer (z. B. AGY schedule) ohne Kindprozesse: darf mit Weckruf neu starten.
+            timer_only_idle = True
+        else:
+            blockers.append("active_statusline")
     if conversation_collision(root, conversation, pid):
         blockers.append("conversation_uuid_collision")
     cooldown = anti_loop_cooldown(pane.get("pane_id", ""), switch_epoch)
     if cooldown > 0:
         blockers.append("anti_loop_cap_active")
     blockers += disk_token_blockers(adapter, reason=reason)
-    return blockers, {"active_descendants": descendants, "cooldown_remaining_s": round(cooldown, 1)}
+    return blockers, {
+        "active_descendants": descendants,
+        "cooldown_remaining_s": round(cooldown, 1),
+        "timer_only_idle": timer_only_idle,
+    }
 
 
 def live_blockers(status: str | None, draft: bool | None) -> list[str]:
@@ -2529,6 +2602,7 @@ def plan_bounce(
         "focused": pane.get("focused"),
         "active_descendants": details["active_descendants"],
         "cooldown_remaining_s": details["cooldown_remaining_s"],
+        "timer_only_bounce": bool(details.get("timer_only_idle")),
         "pane_status": pane.get("agent_status"),
         "pid": rec["pid"],
         "start_epoch": rec["start_epoch"],
@@ -2597,8 +2671,14 @@ def execute_bounce(adapter: AgyAdapter, plan: dict[str, Any], herdr: Any, *, pro
                    "source": plan["source"], "unread_count": briefkasten_unread(pane_id)})
     if result["status"] == "ok":
         if resume_prompt:
+            wakeup_msg = (
+                WAKEUP_TIMER_TEXT
+                if plan.get("timer_only_bounce") and plan["reason"] == "switch_epoch"
+                else None
+            )
             result.update(_wakeup(herdr, pane_id, ready_timeout_s, work_timeout_s, poll_s,
-                                  replay_msg_ids=plan["replay_msg_ids"], cwd=plan.get("cwd")))
+                                  replay_msg_ids=plan["replay_msg_ids"], cwd=plan.get("cwd"),
+                                  wakeup_text=wakeup_msg))
         else:
             result.update({"wakeup_sent": False, "wakeup_status": "disabled"})
     log_event(
@@ -2723,7 +2803,8 @@ def _wakeup_clean_env() -> dict[str, str]:
 
 
 def _wakeup(herdr: Any, pane_id: str, ready_timeout_s: float, work_timeout_s: float, poll_s: float,
-            replay_msg_ids: list[str] | None = None, *, cwd: str | None = None) -> dict[str, Any]:
+            replay_msg_ids: list[str] | None = None, *, cwd: str | None = None,
+            wakeup_text: str | None = None) -> dict[str, Any]:
     """Weckruf nach dem Kontowechsel: erst auf idle warten, Banner wegdrücken, dann über herdr_chat senden."""
     # Ein Fehler beim Beobachten ist getrennt vom Versand zu melden. Der Neustart ist zu diesem Zeitpunkt bereits
     # abgeschlossen, deshalb darf eine herdr-Störung hier nicht als gescheiterter Bounce erscheinen.
@@ -2738,7 +2819,7 @@ def _wakeup(herdr: Any, pane_id: str, ready_timeout_s: float, work_timeout_s: fl
             herdr.send_keys(pane_id, "esc")
             time.sleep(poll_s)
 
-        text = WAKEUP_TEXT
+        text = wakeup_text or WAKEUP_TEXT
         if replay_msg_ids:
             text += " Abgebrochene Nachricht: " + ", ".join(replay_msg_ids) + "."
         safe_cwd = _wakeup_safe_cwd(cwd)
@@ -2916,6 +2997,7 @@ INOTIFY_INSTANCES_PATH = Path("/proc/sys/fs/inotify/max_user_instances")
 
 def heal_timer_units(adapter: AgyAdapter, interval: int) -> dict[str, str]:
     base = f"llm-account-{adapter.name}-heal"
+    accuracy_s = 1 if interval <= 10 else 5
     timer_unit = (
         "[Unit]\n"
         f"Description=llm-account: Heal-Takt für {adapter.name} (ohne inotify)\n\n"
@@ -2923,7 +3005,7 @@ def heal_timer_units(adapter: AgyAdapter, interval: int) -> dict[str, str]:
         "OnBootSec=10s\n"
         "OnActiveSec=10s\n"
         f"OnUnitActiveSec={interval}s\n"
-        "AccuracySec=5s\n"
+        f"AccuracySec={accuracy_s}s\n"
         f"Unit={base}.service\n\n"
         "[Install]\n"
         "WantedBy=timers.target\n"
@@ -3533,6 +3615,7 @@ def _run_autoswitch_phase3_bounces(
                             screen,
                             label,
                             find_active_descendants(proc, int(stale["pid"])),
+                            allow_idle_tasks=(detected_reason in {"quota_reached", "auth_401"}),
                         )
                         if not is_clean_idle:
                             _focused_idle_settled(
@@ -3633,7 +3716,7 @@ def _run_autoswitch_phase3_bounces(
                     adapter,
                     plan,
                     herdr_cli,
-                    resume_prompt=(detected_reason in {"quota_reached", "auth_401"}),
+                    resume_prompt=(detected_reason in {"quota_reached", "auth_401"} or bool(plan.get("timer_only_bounce"))),
                     quiet_recheck_s=quiet_recheck,
                 )
             except CliError as exc:
@@ -3674,6 +3757,27 @@ def _run_autoswitch_phase3_bounces(
     }
 
 
+def _summarize_skipped_bounces(bounces: list[dict[str, Any]]) -> str:
+    counts: dict[str, int] = {}
+    for entry in bounces:
+        if entry.get("status") != "skipped":
+            continue
+        blockers = entry.get("blockers")
+        if isinstance(blockers, list) and blockers:
+            label = str(blockers[0])
+            if label.startswith("Pane nicht bereit"):
+                label = "pane_busy"
+            elif label.startswith("Composer enthält Entwurf"):
+                label = "composer_draft"
+        else:
+            label = str(entry.get("detail") or entry.get("reason") or "skipped")
+        counts[label] = counts.get(label, 0) + 1
+    if not counts:
+        return ""
+    parts = [f"{cnt}x {reason}" for reason, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return " (übersprungen: " + ", ".join(parts) + ")"
+
+
 def _format_autoswitch_result(result: dict[str, Any], as_json: bool) -> str:
     if as_json:
         return json.dumps(result, indent=2, ensure_ascii=False)
@@ -3695,7 +3799,8 @@ def _format_autoswitch_result(result: dict[str, Any], as_json: bool) -> str:
         base = f"Auto-Switch: {decision} (aktiv: {result['active_account'] or '-'})."
     bsum = result["bounce_summary"]
     if bsum["executed"] or bsum["stale_count"]:
-        return f"{base} Bounces: {bsum['executed']}/{bsum['stale_count']}."
+        skipped_note = _summarize_skipped_bounces(result.get("bounces") or []) if bsum["executed"] < bsum["stale_count"] else ""
+        return f"{base} Bounces: {bsum['executed']}/{bsum['stale_count']}{skipped_note}."
     return base
 
 
@@ -3819,6 +3924,47 @@ def _record_auto_switch_delta(
         print(f"llm-account: Warnung: Delta-Log konnte nicht geschrieben werden: {exc}", file=sys.stderr)
 
 
+def _detect_fresh_active_quota_reached(
+    root: Path,
+    switch_epoch: float | None,
+    herdr: Any = None,
+) -> list[str]:
+    """Prüft frische (nach switch_epoch gestartete) AGY-Panes auf primäre Kontosperren auf dem Schirm."""
+    if switch_epoch is None:
+        return []
+    fresh = [r for r in scan_agy_processes(root) if r["start_epoch"] >= switch_epoch and r.get("pane_id")]
+    if not fresh:
+        return []
+    herdr_cli = herdr or HerdrCli()
+    matched: list[str] = []
+    for rec in fresh:
+        pane_id = rec["pane_id"]
+        try:
+            screen = herdr_cli.screen_text(pane_id)
+        except CliError:
+            continue
+        if primary_quota_reached_evidence(screen):
+            matched.append(pane_id)
+    return matched
+
+
+def _active_lane_pcts(
+    accounts: list[dict[str, Any]],
+    active_slot: str | None,
+    lane: str,
+) -> tuple[int | float | None, int | float | None]:
+    acc = next((a for a in accounts if isinstance(a, dict) and a.get("id") == active_slot), None)
+    if acc is None:
+        return None, None
+    lanes = acc.get("lanes")
+    lane_data = lanes.get(lane) if isinstance(lanes, dict) else None
+    if not isinstance(lane_data, dict):
+        return None, None
+    wk = _finite_pct(lane_data.get("weekly_pct"))
+    fh = _effective_five_hour_pct(lane_data)
+    return wk, fh
+
+
 def cmd_auto_switch(
     adapter: AgyAdapter,
     *,
@@ -3849,7 +3995,21 @@ def cmd_auto_switch(
     cached_snap = _read_quotas_snapshot_safe()
     cache_ok, cache_age = _cache_snapshot_matches_block(cached_snap, adapter, phase1_block, now, max_quota_age)
 
-    needs_live_probe = force_probe or reactive_exhausted or not cache_ok
+    fresh_quota_panes: list[str] = []
+    if (
+        not reactive_exhausted
+        and not no_bounce
+        and heal_res not in {"clobber_recovered", "would_recover_clobber"}
+        and phase1_block.get("switch_epoch") is not None
+        and (herdr is not None or proc_root() == Path(DEFAULT_PROC_ROOT))
+    ):
+        fresh_quota_panes = _detect_fresh_active_quota_reached(
+            proc_root(),
+            phase1_block.get("switch_epoch"),
+            herdr=herdr,
+        )
+
+    needs_live_probe = force_probe or reactive_exhausted or bool(fresh_quota_panes) or not cache_ok
     if not needs_live_probe and cached_snap is not None:
         prelim = _evaluate_auto_switch_decision(
             cached_snap["providers"][adapter.name]["accounts"],
@@ -3938,11 +4098,25 @@ def cmd_auto_switch(
                 cache_recheck_pending = False
                 stale_cache = not cache_ok_now
             if not stale_cache:
+                eff_reactive = reactive_exhausted
+                if (
+                    not eff_reactive
+                    and fresh_quota_panes
+                    and phase2_heal not in {"clobber_recovered", "would_recover_clobber"}
+                ):
+                    live_w, live_h = _active_lane_pcts(
+                        snapshot["providers"][adapter.name]["accounts"],
+                        block.get("active_account"),
+                        adapter.primary_lane,
+                    )
+                    # Nur reaktiv umschalten, wenn 5h unterhalb der 20%-FEFO-Rückkehrschwelle liegt (kein Ping-Pong).
+                    if live_h is not None and live_h <= LOW_QUOTA_LIVE_PROBE_PCT:
+                        eff_reactive = True
                 eval_res = _evaluate_auto_switch_decision(
                     snapshot["providers"][adapter.name]["accounts"],
                     block.get("active_account"),
                     adapter.primary_lane,
-                    reactive_exhausted=reactive_exhausted,
+                    reactive_exhausted=eff_reactive,
                 )
                 trigger_reason = eval_res["trigger_reason"]
                 if eval_res["action"] != "switch":
