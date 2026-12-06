@@ -303,19 +303,33 @@ def test_token_expiry_is_checked_when_present(world, env, value, expected):
         assert expected in blockers
 
 
-# ---- S3-2: protected_human_tab nur für menschliche Tabs ----
+# ---- Hugo-Rollenprofil ohne Namens-Unantastbarkeit ----
 
-def test_protected_human_tab_flag_is_false_for_architekt_tabs(world):
+def test_plan_exposes_hugo_role_profile_for_any_tab_without_name_blockers(world):
     add_agy(world.proc, 4242, "w1:p1", cwd=world.cwd)
-    assert plan_for(world, herdr=FakeHerdr([pane()], tab="architekt"))["protected_human_tab"] is False
-    assert plan_for(world, herdr=FakeHerdr([pane()], tab="vermarkter"))["protected_human_tab"] is True
-
-
-def test_architekt_tab_stays_protected_for_switch_epoch(world):
-    add_agy(world.proc, 4242, "w1:p1", cwd=world.cwd)
-    plan = plan_for(world, herdr=FakeHerdr([pane()], tab="architekt"))
-    assert "protected_architekt_tab" in plan["blockers"]
-    assert plan["recommended_action"] == "herdr-mutter-kind"
+    role_maps = ({"architekt": "standing_or_parallel_architect", "vermarkter": "default_session"}, {}, ())
+    arch_plan = la.plan_bounce(
+        world.env.adapter,
+        "w1:p1",
+        FakeHerdr([pane()], tab="architekt"),
+        proc=world.proc,
+        reason="switch_epoch",
+        force_pane=True,
+        role_maps=role_maps,
+    )
+    verm_plan = la.plan_bounce(
+        world.env.adapter,
+        "w1:p1",
+        FakeHerdr([pane()], tab="vermarkter"),
+        proc=world.proc,
+        reason="switch_epoch",
+        force_pane=True,
+        role_maps=role_maps,
+    )
+    assert arch_plan["role_profile"] == "standing_or_parallel_architect"
+    assert arch_plan["blockers"] == []
+    assert verm_plan["role_profile"] == "default_session"
+    assert verm_plan["blockers"] == []
 
 
 def test_auth_401_without_evidence_in_the_screen_is_refused(world):
@@ -330,12 +344,18 @@ def test_auth_401_without_source_is_refused(world):
     assert "zielbindung_quelle_fehlt" in plan["blockers"]
 
 
-def test_human_tab_rescues_on_auth_401_while_manual_switch_epoch_keeps_guard(world):
+def test_role_tabs_bounce_on_auth_401_and_switch_epoch_without_untouchability(world, env):
     add_agy(world.proc, 4242, "w1:p1", cwd=world.cwd, start_epoch=SWITCH_EPOCH + 100)
+    token = env.live / TOKEN_REL
+    token.parent.mkdir(parents=True, exist_ok=True)
+    token.write_text(json.dumps({"id_token_email": "a@example.invalid"}), encoding="utf-8")
+    la.cmd_save(env.adapter, "a", "Account A")
+    _quota(env, updated=time.time(), auth="ok", active="a")
     plan_401 = plan_for(world, herdr=FakeHerdr([pane()], tab="vermarkter", screen=ARCH_SCREEN),
                         reason="auth_401", source="msg-1")
-    assert "protected_human_tab" not in plan_401["blockers"]
-    plan_manual = la.plan_bounce(
+    assert plan_401["blockers"] == []
+    assert plan_401["recommended_action"] == "in_place_resume"
+    plan_switch = la.plan_bounce(
         world.env.adapter,
         "w1:p1",
         FakeHerdr([pane()], tab="vermarkter"),
@@ -343,7 +363,8 @@ def test_human_tab_rescues_on_auth_401_while_manual_switch_epoch_keeps_guard(wor
         reason="switch_epoch",
         force_pane=True,
     )
-    assert "protected_human_tab" in plan_manual["blockers"]
+    assert plan_switch["blockers"] == []
+    assert plan_switch["recommended_action"] == "in_place_resume"
 
 
 def test_unknown_reason_is_rejected(world):

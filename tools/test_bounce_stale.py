@@ -399,27 +399,135 @@ def test_scan_reads_model_from_short_flag_m_as_well(world):
     assert rec["pane_id"] == "w1:p9"
 
 
-def test_protected_human_tabs_are_flagged_but_ordinary_tabs_are_not():
-    assert la.protected_tab("design studio")
-    assert la.protected_tab("architekt-2")
-    assert la.protected_tab("🏗 architekt")
-    assert la.protected_tab("senior-architekt")
-    assert la.protected_tab("🔥 eskalations-architekt")
-    assert la.protected_tab("vermarkter")
-    assert not la.protected_tab("🔨 bauer")
-    assert not la.protected_tab("Bau")
-    assert not la.protected_tab(None)
+def test_canonical_role_stem_and_hugo_profile_resolution_have_no_name_untouchability():
+    assert la.canonical_role_stem("design studio (Gen 12)") == "design-studio"
+    assert la.canonical_role_stem("🏗 architekt-2") == "architekt-2"
+    assert la.canonical_role_stem("sherlock-512 › sherlock (Gen 11)") == "sherlock"
+    assert la.canonical_role_stem("#380 · rückwärts-planung") == "380-rueckwaerts-planung"
+    assert la.canonical_role_stem(None) == ""
+    role_maps = (
+        {"architekt-2": "standing_or_parallel_architect", "sherlock": "default_session"},
+        {"sherlock": "c1_mother"},
+        ("sherlock",),
+    )
+    assert la.resolve_role_profile("🏗 architekt-2", role_maps=role_maps) == (
+        "architekt-2",
+        "standing_or_parallel_architect",
+    )
+    # Konfig-Override (session-rotation.json) schlägt Selbstklassifizierung/Fallback wie in mothr.
+    assert la.resolve_role_profile("sherlock (Gen 11)", role_maps=role_maps) == ("sherlock", "c1_mother")
+    # Familien-Override schlägt auch einen veralteten fail_closed_fallback auf dem Kind-Stamm.
+    role_maps_fam = (
+        {"sherlock-512": "default_session"},
+        {"sherlock": "c1_mother"},
+        ("sherlock",),
+    )
+    assert la.resolve_role_profile("sherlock-512", role_maps=role_maps_fam) == ("sherlock-512", "c1_mother")
+    assert la.resolve_role_profile("design studio", role_maps=role_maps) == ("design-studio", "default_session")
 
 
-def test_plan_reports_tab_label_and_protection(world):
+def test_plan_reports_tab_label_and_role_profile_without_untouchability(world):
     add_agy(world.proc, 4242, "w1:p1", cwd=world.cwd)
-    plan = la.plan_bounce(la.ADAPTERS["agy"], "w1:p1", FakeHerdr([pane()], tab="design studio"), proc=world.proc)
+    role_maps = ({"design-studio": "default_session"}, {}, ())
+    plan = la.plan_bounce(
+        la.ADAPTERS["agy"],
+        "w1:p1",
+        FakeHerdr([pane()], tab="design studio"),
+        proc=world.proc,
+        role_maps=role_maps,
+    )
     assert plan["tab_label"] == "design studio"
-    assert plan["protected_human_tab"] is True
-    # AUTH-HEAL-1a Bedingung 1: menschliche Tabs sind immer gesperrt. Die frühere reine Ausweisung
-    # ohne Blocker widersprach dieser Regel und wurde deshalb auf einen festen Blocker umgestellt.
-    assert "protected_human_tab" in plan["blockers"]
+    assert plan["role_stem"] == "design-studio"
+    assert plan["role_profile"] == "default_session"
+    assert plan["blockers"] == []
+    assert plan["recommended_action"] == "in_place_resume"
+
+
+def test_plan_blocks_fail_closed_when_tab_label_is_none(world):
+    add_agy(world.proc, 4242, "w1:p1", cwd=world.cwd)
+    plan = la.plan_bounce(la.ADAPTERS["agy"], "w1:p1", FakeHerdr([pane()], tab=None), proc=world.proc)
+    assert "tab_schutz_unbekannt" in plan["blockers"]
     assert plan["recommended_action"] == "herdr-mutter-kind"
+
+
+def test_load_hugo_role_maps_checked_handles_missing_corrupt_schema_symlink_and_invalid_profile(tmp_path, monkeypatch):
+    # 1) Fehlende Dateien: kein Fehler, leere Maps
+    monkeypatch.setenv("LLM_ACCOUNT_ROLE_CLASSIFICATIONS_PATH", str(tmp_path / "missing-cls.json"))
+    monkeypatch.setenv("LLM_ACCOUNT_ROTATION_CONFIG_PATH", str(tmp_path / "missing-rot.json"))
+    maps, err = la._load_hugo_role_maps_checked()
+    assert maps == ({}, {}, ())
+    assert err is None
+
+    # 2) Kaputtes JSON -> fail-soft + role_map_error
+    bad_cls = tmp_path / "bad.json"
+    bad_cls.write_text("{kaputt", encoding="utf-8")
+    monkeypatch.setenv("LLM_ACCOUNT_ROLE_CLASSIFICATIONS_PATH", str(bad_cls))
+    maps, err = la._load_hugo_role_maps_checked()
+    assert maps == ({}, {}, ())
+    assert err == "role_classifications_unreadable"
+
+    # 3) Falsches Schema -> fail-soft + role_map_error
+    wrong_schema = tmp_path / "wrong-schema.json"
+    wrong_schema.write_text(json.dumps({"schema": "other-v99", "classifications": {}}), encoding="utf-8")
+    monkeypatch.setenv("LLM_ACCOUNT_ROLE_CLASSIFICATIONS_PATH", str(wrong_schema))
+    maps, err = la._load_hugo_role_maps_checked()
+    assert maps == ({}, {}, ())
+    assert err == "role_classifications_bad_schema"
+
+    # 4) Symlink wird über O_NOFOLLOW abgewiesen und als unreadable gemeldet
+    real_cls = tmp_path / "real.json"
+    real_cls.write_text(
+        json.dumps(
+            {
+                "schema": "role-classifications-v1",
+                "classifications": {
+                    "arch-ok": {"profile": "standing_or_parallel_architect", "source": "self"},
+                    "bad-prof": {"profile": "super_admin_invalid", "source": "self"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    sym_cls = tmp_path / "sym.json"
+    sym_cls.symlink_to(real_cls)
+    monkeypatch.setenv("LLM_ACCOUNT_ROLE_CLASSIFICATIONS_PATH", str(sym_cls))
+    maps, err = la._load_hugo_role_maps_checked()
+    assert maps == ({}, {}, ())
+    assert err == "role_classifications_unreadable"
+
+    # 5) Reguläre Datei filtert unbekannte Profile sauber heraus, behält gültige
+    monkeypatch.setenv("LLM_ACCOUNT_ROLE_CLASSIFICATIONS_PATH", str(real_cls))
+    maps, err = la._load_hugo_role_maps_checked()
+    assert err is None
+    assert maps[0] == {"arch-ok": "standing_or_parallel_architect"}
+
+
+def test_canonical_role_stem_matches_mothr_contract(monkeypatch):
+    mothr_root = Path.home() / "projects/mothr"
+    mothr_gate = mothr_root / "core/protocol/role_classification_gate.py"
+    if not mothr_gate.is_file():
+        pytest.skip("lokales mothr-Repo nicht vorhanden")
+    monkeypatch.syspath_prepend(str(mothr_root))
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("mothr_role_gate", mothr_gate)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    samples = [
+        None,
+        "",
+        "design studio (Gen 12)",
+        "🏗 architekt-2",
+        "sherlock-512 › sherlock (Gen 11)",
+        "#380 · rückwärts-planung",
+        "vermarkter [abgelöst]",
+        "proj__senior_architekt_gen4",
+        "nr1",
+        "simon",
+        "feuerwehr › 1 (Gen 33)",
+        "a" * 300,
+    ]
+    for sample in samples:
+        assert la.canonical_role_stem(sample) == mod.canonical_role_stem(sample), f"Abweichung bei {sample!r}"
 
 
 def test_composer_draft_is_detected_and_blocks_before_exit(world):
