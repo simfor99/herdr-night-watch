@@ -330,12 +330,20 @@ def test_auth_401_without_source_is_refused(world):
     assert "zielbindung_quelle_fehlt" in plan["blockers"]
 
 
-def test_human_tab_stays_blocked_even_with_auth_401(world):
+def test_human_tab_rescues_on_auth_401_while_manual_switch_epoch_keeps_guard(world):
     add_agy(world.proc, 4242, "w1:p1", cwd=world.cwd, start_epoch=SWITCH_EPOCH + 100)
-    plan = plan_for(world, herdr=FakeHerdr([pane()], tab="vermarkter", screen=ARCH_SCREEN),
-                    reason="auth_401", source="msg-1")
-    assert "protected_human_tab" in plan["blockers"]
-    assert plan["recommended_action"] == "herdr-mutter-kind"
+    plan_401 = plan_for(world, herdr=FakeHerdr([pane()], tab="vermarkter", screen=ARCH_SCREEN),
+                        reason="auth_401", source="msg-1")
+    assert "protected_human_tab" not in plan_401["blockers"]
+    plan_manual = la.plan_bounce(
+        world.env.adapter,
+        "w1:p1",
+        FakeHerdr([pane()], tab="vermarkter"),
+        proc=world.proc,
+        reason="switch_epoch",
+        force_pane=True,
+    )
+    assert "protected_human_tab" in plan_manual["blockers"]
 
 
 def test_unknown_reason_is_rejected(world):

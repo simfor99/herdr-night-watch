@@ -352,18 +352,20 @@ def test_fefo_anti_ping_pong_ignores_2_pct_and_returns_only_above_2_pct_and_20_p
 
 
 def test_cooldown_prevents_ping_pong_switch(env):
-    _setup_two_slots(env, active="acc2", switch_epoch=time.time() - 30)
+    # FEFO-Rückwechsel hält vollen 300s-Cooldown ein; Notfall-Drain kappt auf EMERGENCY_COOLDOWN_S (15s).
+    _setup_two_slots(env, active="acc1", switch_epoch=time.time() - 30)
     set_usage(env, {
         "a@example.test": tsv(90, 90, 90, 90, resetw=RESET_LATER),
-        "b@example.test": tsv(0, 60, 0, 60, resetw=RESET_EARLIER),
+        "b@example.test": tsv(50, 60, 50, 60, resetw=RESET_EARLIER),
     })
 
     out = json.loads(la.cmd_auto_switch(env.adapter, as_json=True, cooldown=300, no_bounce=True))
 
     assert out["decision"] == "cooldown_active"
+    assert out["trigger_reason"] == "fefo_earlier_reset_ready"
     assert 200 <= out["cooldown_remaining_s"] <= 300
-    assert out["target_slot"] == "acc1"
-    assert _read_registry_block(env)["active_account"] == "acc2"
+    assert out["target_slot"] == "acc2"
+    assert _read_registry_block(env)["active_account"] == "acc1"
 
 
 def test_sub_floor_accounts_do_not_ping_pong(env):
@@ -682,7 +684,7 @@ def test_phase3_bounces_only_unfocused_idle_unprotected_panes_with_no_resume_pro
     # p2 (focused=True) -> im 1. Tick wegen Focus-Settle geskippt
     # p3 (working) -> geskippt
     # p4 (architekt, idle, unfocused) -> soll beim Kontowechsel ebenfalls gebounct werden
-    # p5 (vermarkter) -> geskippt
+    # p5 (vermarkter, idle, unfocused) -> keine Unantastbarkeit: soll ebenfalls gebounct werden (max_bounces=3)
     add_agy(world.proc, 4101, "w1:p1", conv=_conv_uuid(1), start_epoch=BTIME + 100, cwd=world.cwd)
     add_agy(world.proc, 4102, "w1:p2", conv=_conv_uuid(2), start_epoch=BTIME + 200, cwd=world.cwd)
     add_agy(world.proc, 4103, "w1:p3", conv=_conv_uuid(3), start_epoch=BTIME + 300, cwd=world.cwd)
@@ -710,7 +712,11 @@ def test_phase3_bounces_only_unfocused_idle_unprotected_panes_with_no_resume_pro
 
         def run(self, pane_id, text):
             super().run(pane_id, text)
-            pid_map = {"w1:p1": ("4101", 4999, _conv_uuid(1)), "w1:p4": ("4104", 4998, _conv_uuid(4))}
+            pid_map = {
+                "w1:p1": ("4101", 4999, _conv_uuid(1)),
+                "w1:p4": ("4104", 4998, _conv_uuid(4)),
+                "w1:p5": ("4105", 4997, _conv_uuid(5)),
+            }
             old_pid, new_pid, conv = pid_map[pane_id]
             if text == "/exit":
                 for sub in (world.proc / old_pid).iterdir():
@@ -720,19 +726,18 @@ def test_phase3_bounces_only_unfocused_idle_unprotected_panes_with_no_resume_pro
                 add_agy(world.proc, new_pid, pane_id, conv=conv, start_epoch=int(time.time()), cwd=world.cwd)
 
     herdr = MultiHerdr(panes)
-    out = json.loads(la.cmd_auto_switch(world.env.adapter, as_json=True, quiet_recheck=0.0, herdr=herdr))
+    out = json.loads(la.cmd_auto_switch(world.env.adapter, as_json=True, max_bounces=3, quiet_recheck=0.0, herdr=herdr))
 
     assert out["decision"] == "switched"
-    assert out["bounce_summary"]["executed"] == 2
+    assert out["bounce_summary"]["executed"] == 3
     bounced = [b for b in out["bounces"] if b["status"] == "ok"]
-    assert [b["pane_id"] for b in bounced] == ["w1:p1", "w1:p4"]
+    assert [b["pane_id"] for b in bounced] == ["w1:p1", "w1:p5", "w1:p4"]
     assert all(b["wakeup_status"] == "disabled" for b in bounced)
     skipped = {b["pane_id"]: b for b in out["bounces"] if b["status"] == "skipped"}
-    assert set(skipped) == {"w1:p2", "w1:p3", "w1:p5"}
+    assert set(skipped) == {"w1:p2", "w1:p3"}
     assert "pane_focused" in skipped["w1:p2"]["blockers"]
     assert skipped["w1:p3"]["reason"] == "live_blockers"
-    assert "protected_human_tab" in skipped["w1:p5"]["blockers"]
-    assert [c[0] for c in herdr.calls] == ["w1:p1", "w1:p1", "w1:p4", "w1:p4"]
+    assert [c[0] for c in herdr.calls] == ["w1:p1", "w1:p1", "w1:p5", "w1:p5", "w1:p4", "w1:p4"]
 
 
 def test_phase3_respects_max_bounces_and_start_epoch_order(world, monkeypatch):
@@ -1007,7 +1012,7 @@ def test_quota_reached_allows_stale_architekt_only_with_evidence_and_source(worl
     )
     assert "quota_reached_nicht_belegt" in plan_no_ev["blockers"]
 
-    # Menschlicher Tab & fokussierter Tab bleiben strikt gesperrt
+    # Auch vermarkter darf bei quota_reached gerettet werden (keine Unantastbarkeit bei Quota-Sperre).
     plan_human = la.plan_bounce(
         world.env.adapter,
         "w1:p1",
@@ -1016,7 +1021,8 @@ def test_quota_reached_allows_stale_architekt_only_with_evidence_and_source(worl
         reason="quota_reached",
         source="dv2:msg-9",
     )
-    assert "protected_human_tab" in plan_human["blockers"]
+    assert plan_human["blockers"] == []
+    assert plan_human["recommended_action"] == "in_place_resume"
 
     plan_focus = la.plan_bounce(
         world.env.adapter,
@@ -1523,32 +1529,50 @@ def test_p0_large_db_above_soft_threshold_bounces_with_warning_and_blocks_above_
     assert any("Schwelle" in b for b in by_pane["w1:p2"]["blockers"])
 
 
-def test_p0_phase3_bounces_idle_architekt_tab_while_keeping_human_tabs_protected(world):
+def test_p0_phase3_bounces_idle_architekt_and_human_tabs_while_protecting_drafts(world):
     _p0_switch_world(world)
     add_agy(world.proc, 4101, "w1:p1", conv=_conv_uuid(1), model=MODEL, start_epoch=BTIME + 100, cwd=world.cwd)
     add_agy(world.proc, 4102, "w1:p2", conv=_conv_uuid(2), model=MODEL, start_epoch=BTIME + 200, cwd=world.cwd)
     add_agy(world.proc, 4103, "w1:p3", conv=_conv_uuid(3), model=MODEL, start_epoch=BTIME + 300, cwd=world.cwd)
+    add_agy(world.proc, 4104, "w1:p4", conv=_conv_uuid(4), model=MODEL, start_epoch=BTIME + 400, cwd=world.cwd)
 
     panes = [
         {**pane(pane_id="w1:p1", conv=_conv_uuid(1), status="idle"), "tab_id": "t-arch", "focused": False},
         {**pane(pane_id="w1:p2", conv=_conv_uuid(2), status="idle"), "tab_id": "t-verm", "focused": False},
         {**pane(pane_id="w1:p3", conv=_conv_uuid(3), status="idle"), "tab_id": "t-ds", "focused": False},
+        {**pane(pane_id="w1:p4", conv=_conv_uuid(4), status="idle"), "tab_id": "t-verm-draft", "focused": False},
     ]
-    labels = {"t-arch": "🏗️ architekt-2", "t-verm": "vermarkter", "t-ds": "design studio"}
-    herdr = _make_p0_herdr(world, panes, labels, exit_pids={"w1:p1": 4101})
+    labels = {
+        "t-arch": "🏗️ architekt-2",
+        "t-verm": "vermarkter",
+        "t-ds": "design studio",
+        "t-verm-draft": "vermarkter (Gen 11)",
+    }
+    draft_screen = "─" * 40 + "\n> angefangener Text\n" + "─" * 40 + "\nauto · Gemini 4 Neon · high\n"
+    herdr = _make_p0_herdr(
+        world,
+        panes,
+        labels,
+        screens={"w1:p4": draft_screen},
+        exit_pids={"w1:p1": 4101, "w1:p2": 4102, "w1:p3": 4103},
+    )
 
-    # Direkter plan_bounce ohne allow_architekt schützt weiter
+    # Direkter plan_bounce ohne allow_architekt/allow_human_tabs schützt manuell weiter
     assert "protected_architekt_tab" in la.plan_bounce(
         world.env.adapter, "w1:p1", herdr, proc=world.proc
     )["blockers"]
+    assert "protected_human_tab" in la.plan_bounce(
+        world.env.adapter, "w1:p2", herdr, proc=world.proc
+    )["blockers"]
 
-    out = json.loads(la.cmd_auto_switch(world.env.adapter, as_json=True, quiet_recheck=0.0, herdr=herdr))
+    out = json.loads(la.cmd_auto_switch(world.env.adapter, as_json=True, max_bounces=4, quiet_recheck=0.0, herdr=herdr))
     by_pane = {b["pane_id"]: b for b in out["bounces"]}
     assert by_pane["w1:p1"]["status"] == "ok"
-    assert by_pane["w1:p2"]["status"] == "skipped"
-    assert "protected_human_tab" in by_pane["w1:p2"]["blockers"]
-    assert by_pane["w1:p3"]["status"] == "skipped"
-    assert "protected_human_tab" in by_pane["w1:p3"]["blockers"]
+    assert by_pane["w1:p2"]["status"] == "ok"
+    assert by_pane["w1:p3"]["status"] == "ok"
+    # Composer-Entwurf schützt vermarkter weiter vor Datenverlust!
+    assert by_pane["w1:p4"]["status"] == "skipped"
+    assert by_pane["w1:p4"]["reason"] == "live_blockers"
 
 
 def test_p0_quota_reached_upgrades_priority_skips_30s_sleep_and_wakes_session(world, fake_chat, monkeypatch):
@@ -1587,8 +1611,8 @@ def test_p0_quota_reached_upgrades_priority_skips_30s_sleep_and_wakes_session(wo
     assert 30.0 not in sleeps
 
 
-def test_p0_focused_idle_pane_settles_after_60s_resets_on_draft_or_working_and_rescues_quota(world, fake_chat, monkeypatch):
-    assert la.FOCUSED_IDLE_SETTLE_S == 60.0
+def test_p0_focused_idle_pane_settles_after_30s_resets_on_draft_or_working_and_rescues_quota(world, fake_chat, monkeypatch):
+    assert la.FOCUSED_IDLE_SETTLE_S == 30.0
     base_now = 1_800_000_000.0
     clock = [base_now]
     monkeypatch.setattr(la.time, "time", lambda: clock[0])
@@ -1637,13 +1661,13 @@ def test_p0_focused_idle_pane_settles_after_60s_resets_on_draft_or_working_and_r
     assert "w1NA:pQ" in state1["_focused_idle"]
     assert oct((world.env.state / "bounce-state.json").stat().st_mode & 0o777) == "0o600"
 
-    # Tick 2 (t=+30s): noch < 60s -> weiter geskippt
-    clock[0] = base_now + 30.0
+    # Tick 2 (t=+15s): noch < 30s -> weiter geskippt
+    clock[0] = base_now + 15.0
     out2 = _tick()
     assert out2["bounce_summary"]["executed"] == 0
 
-    # Tick 3 (t=+61s, aber Composer-Entwurf!): NIEMALS bouncen, Settle gelöscht!
-    clock[0] = base_now + 61.0
+    # Tick 3 (t=+31s, aber Composer-Entwurf!): NIEMALS bouncen, Settle gelöscht!
+    clock[0] = base_now + 31.0
     screens["w1NA:pQ"] = "─" * 40 + "\n> hallo\n" + "─" * 40 + "\nauto · Gemini 4 Neon · high\n"
     out3 = _tick()
     assert out3["bounce_summary"]["executed"] == 0
@@ -1651,28 +1675,28 @@ def test_p0_focused_idle_pane_settles_after_60s_resets_on_draft_or_working_and_r
     state3 = json.loads((world.env.state / "bounce-state.json").read_text(encoding="utf-8"))
     assert "w1NA:pQ" not in state3.get("_focused_idle", {})
 
-    # Tick 4 (t=+62s, Composer wieder leer): startet Settle neu
-    clock[0] = base_now + 62.0
+    # Tick 4 (t=+32s, Composer wieder leer): startet Settle neu
+    clock[0] = base_now + 32.0
     screens["w1NA:pQ"] = EMPTY_SCREEN
     out4 = _tick()
     assert out4["bounce_summary"]["executed"] == 0
 
-    # Tick 5 (t=+100s, status=working): NIEMALS bouncen, Settle gelöscht!
-    clock[0] = base_now + 100.0
+    # Tick 5 (t=+50s, status=working): NIEMALS bouncen, Settle gelöscht!
+    clock[0] = base_now + 50.0
     panes[0]["agent_status"] = "working"
     out5 = _tick()
     assert out5["bounce_summary"]["executed"] == 0
     state5 = json.loads((world.env.state / "bounce-state.json").read_text(encoding="utf-8"))
     assert "w1NA:pQ" not in state5.get("_focused_idle", {})
 
-    # Tick 6 (t=+101s, wieder idle): Settle startet ab t=+101s
-    clock[0] = base_now + 101.0
+    # Tick 6 (t=+51s, wieder idle): Settle startet ab t=+51s
+    clock[0] = base_now + 51.0
     panes[0]["agent_status"] = "idle"
     out6 = _tick()
     assert out6["bounce_summary"]["executed"] == 0
 
-    # Tick 7 (t=+162s, >= 60s unverändert idle + leerer Composer): wird sauber gebounct!
-    clock[0] = base_now + 162.0
+    # Tick 7 (t=+82s, >= 30s unverändert idle + leerer Composer): wird sauber gebounct!
+    clock[0] = base_now + 82.0
     out7 = _tick()
     assert out7["bounce_summary"]["executed"] == 1
     assert out7["bounces"][0]["status"] == "ok"
@@ -2166,4 +2190,146 @@ def test_heal_timer_units_uses_1s_accuracy_for_short_interval(env):
     assert "OnUnitActiveSec=5s" in short_timer
     assert "AccuracySec=1s" in short_timer
     assert "OnUnitActiveSec=30s" in long_timer
+    assert "AccuracySec=5s" in long_timer
+
+
+def test_emergency_drain_uses_short_15s_cooldown_while_fefo_keeps_300s(env):
+    """Notfall-Drain wartet maximal 15 s statt 5 Minuten; FEFO behält vollen 300s-Cooldown."""
+    # Nach 5 s: Notfall-Cooldown (15 s) greift noch knapp
+    _setup_two_slots(env, active="acc2", switch_epoch=time.time() - 5)
+    set_usage(env, {
+        "a@example.test": tsv(90, 90, 90, 90, resetw=RESET_LATER),
+        "b@example.test": tsv(0, 60, 0, 60, resetw=RESET_EARLIER),
+    })
+    out_5s = json.loads(la.cmd_auto_switch(env.adapter, as_json=True, cooldown=300, no_bounce=True))
+    assert out_5s["decision"] == "cooldown_active"
+    assert 0 < out_5s["cooldown_remaining_s"] <= la.EMERGENCY_COOLDOWN_S
+
+    # Nach 20 s (> 15 s, << 300 s): Notfall-Drain schaltet sofort auf acc1 um!
+    reg_path = env.state / "accounts.json"
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    reg["providers"]["agy"]["switch_epoch"] = time.time() - 20
+    reg_path.write_text(json.dumps(reg), encoding="utf-8")
+    out_20s = json.loads(la.cmd_auto_switch(env.adapter, as_json=True, cooldown=300, force_probe=True, no_bounce=True))
+    assert out_20s["decision"] == "switched"
+    assert out_20s["target_slot"] == "acc1"
+    assert out_20s["trigger_reason"] == "five_hour_exhausted"
+
+
+def test_reactive_weekly_quota_switch_quarantines_slot_against_fefo_ping_pong_until_reset(world):
+    """Frische Pane mit Individual quota reached bei Weekly=8% / 5h=52% schaltet sofort um und verhindert FEFO-Ping-Pong."""
+    env = world.env
+    switch_epoch = int(time.time()) - 600
+    _setup_two_slots(env, active="acc2", switch_epoch=float(switch_epoch))
+    _write_quotas(
+        env,
+        active="acc2",
+        switch_epoch=float(switch_epoch),
+        updated_epoch=time.time() - 5,
+        accounts=[
+            _acc_entry("acc1", weekly_pct=96, five_hour_pct=91, weekly_reset=RESET_LATER, is_active=False),
+            _acc_entry("acc2", weekly_pct=50, five_hour_pct=52, weekly_reset=RESET_EARLIER, is_active=True),
+        ],
+    )
+    add_agy(world.proc, 5201, "w1:p1", conv=_conv_uuid(1), model=MODEL, start_epoch=switch_epoch + 60, cwd=world.cwd)
+    fresh_quota_screen = "Individual quota reached. Resets in 81h.\n" + EMPTY_SCREEN
+    herdr = _make_p0_herdr(
+        world,
+        [pane(pane_id="w1:p1", conv=_conv_uuid(1))],
+        {"w1:t1": "sherlock"},
+        screens={"w1:p1": fresh_quota_screen},
+        exit_pids={"w1:p1": 5201},
+    )
+    # Weekly=8% (<= 15%, aber > 2%) bei 5h=52%: muss sofort reaktiv umschalten!
+    set_usage(env, {
+        "a@example.test": tsv(91, 96, 91, 96, resetw=RESET_LATER),
+        "b@example.test": tsv(52, 8, 52, 8, resetw=RESET_EARLIER),
+    })
+    out_sw = json.loads(la.cmd_auto_switch(env.adapter, as_json=True, quiet_recheck=0.0, herdr=herdr))
+    assert out_sw["decision"] == "switched"
+    assert out_sw["target_slot"] == "acc1"
+    assert out_sw["trigger_reason"] == "reactive_quota_reached"
+
+    # Selbst nach abgelaufenem Cooldown, abgelaufener 30m-TTL (ts - 3600s) und 5h-Reset (52% -> 100%)
+    # darf FEFO NICHT auf das wegen Weekly=8% quarantaenisierte acc2 zurückwechseln!
+    bs_path = env.state / "bounce-state.json"
+    bs_data = json.loads(bs_path.read_text(encoding="utf-8"))
+    bs_data["_reactive_quarantine"]["acc2"]["ts"] = time.time() - 3600.0
+    bs_path.write_text(json.dumps(bs_data), encoding="utf-8")
+
+    reg_path = env.state / "accounts.json"
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    reg["providers"]["agy"]["switch_epoch"] = time.time() - 600
+    reg_path.write_text(json.dumps(reg), encoding="utf-8")
+    set_usage(env, {
+        "a@example.test": tsv(91, 96, 91, 96, resetw=RESET_LATER),
+        "b@example.test": tsv(100, 8, 100, 8, resetw=RESET_EARLIER),
+    })
+    out_no_pp = json.loads(la.cmd_auto_switch(env.adapter, as_json=True, force_probe=True, no_bounce=True))
+    assert out_no_pp["decision"] == "stay_healthy"
+    assert out_no_pp["active_account"] == "acc1"
+
+    # Auch wenn acc1 ebenfalls reaktiv meldet, darf Pfad A NICHT zurück auf das quarantaenisierte acc2 ping-pongen!
+    out_no_reactive_pp = json.loads(
+        la.cmd_auto_switch(env.adapter, as_json=True, force_probe=True, reactive_exhausted=True, no_bounce=True)
+    )
+    assert out_no_reactive_pp["decision"] == "all_slots_exhausted"
+    assert out_no_reactive_pp["active_account"] == "acc1"
+
+    # Bei echtem Notfall-Drain (acc1=1% Weekly) auf ein quarantaenisiertes Ziel gilt der volle 300s-Cooldown (nicht 15s)!
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    reg["providers"]["agy"]["switch_epoch"] = time.time() - 30
+    reg_path.write_text(json.dumps(reg), encoding="utf-8")
+    set_usage(env, {
+        "a@example.test": tsv(91, 1, 91, 1, resetw=RESET_LATER),
+        "b@example.test": tsv(100, 8, 100, 8, resetw=RESET_EARLIER),
+    })
+    out_q_cd = json.loads(la.cmd_auto_switch(env.adapter, as_json=True, cooldown=300, force_probe=True, no_bounce=True))
+    assert out_q_cd["decision"] == "cooldown_active"
+    assert out_q_cd["target_slot"] == "acc2"
+    assert 200 <= out_q_cd["cooldown_remaining_s"] <= 300
+
+    # Nach echtem Weekly-Reset (reset_iso > +3600s, selbst bei noch niedrigem Prozentwert) hebt die Quarantäne ab!
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    reg["providers"]["agy"]["switch_epoch"] = time.time() - 600
+    reg_path.write_text(json.dumps(reg), encoding="utf-8")
+    set_usage(env, {
+        "a@example.test": tsv(91, 96, 91, 96, resetw=RESET_LATER),
+        "b@example.test": tsv(100, 10, 100, 10, resetw="2026-11-28T12:00:00Z"),
+    })
+    out_reset = json.loads(la.cmd_auto_switch(env.adapter, as_json=True, force_probe=True, no_bounce=True))
+    assert out_reset["decision"] == "switched"
+    assert out_reset["target_slot"] == "acc2"
+    assert out_reset["trigger_reason"] == "fefo_earlier_reset_ready"
+
+
+def test_five_hour_reactive_quarantine_lifts_only_on_five_hour_reset(env):
+    """5h-gebundene Quarantäne (weekly=80%, 5h=6%) überdauert 1800s-TTL und hebt erst beim 5h-Reset ab."""
+    la._record_reactive_quarantine(
+        "acc2",
+        weekly_pct=80,
+        five_hour_pct=6,
+        weekly_reset=RESET_EARLIER,
+        five_hour_reset=RESET_5H,
+        now=1000.0,
+    )
+    acc_still_low = [_acc_entry("acc2", weekly_pct=80, five_hour_pct=6, weekly_reset=RESET_EARLIER)]
+    assert "acc2" in la._active_reactive_quarantined_slots(acc_still_low, "gemini", now=5000.0)
+
+    # Nach 5h-Reset (+4h) hebt die Quarantäne ab
+    acc_reset = [_acc_entry("acc2", weekly_pct=80, five_hour_pct=10, weekly_reset=RESET_EARLIER)]
+    acc_reset[0]["lanes"]["gemini"]["five_hour_reset"] = "2026-11-22T22:00:00Z"
+    assert "acc2" not in la._active_reactive_quarantined_slots(acc_reset, "gemini", now=5000.0)
+
+
+def test_autoswitch_timer_units_uses_1s_accuracy_for_30s_interval(env):
+    short_timer = la.autoswitch_timer_units(
+        env.adapter, interval=30, max_quota_age=90, cooldown=300, max_bounces=15
+    )["llm-account-agy-autoswitch.timer"]
+    long_timer = la.autoswitch_timer_units(
+        env.adapter, interval=60, max_quota_age=180, cooldown=300, max_bounces=6
+    )["llm-account-agy-autoswitch.timer"]
+    assert "OnUnitActiveSec=30s" in short_timer
+    assert "AccuracySec=1s" in short_timer
+    assert "OnUnitActiveSec=60s" in long_timer
     assert "AccuracySec=5s" in long_timer

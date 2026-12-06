@@ -44,9 +44,19 @@ DRAIN_ZERO_THRESHOLD_PCT = 2
 FEFO_RETURN_FIVE_HOUR_MIN_PCT = 20
 AUTO_SWITCH_WALLCLOCK_BUDGET_S = 120.0
 AUTO_SWITCH_STALE_CACHE_MAX_AGE_S = 120.0
-LOW_QUOTA_LIVE_PROBE_PCT = 10
-LOW_WEEKLY_LIVE_PROBE_PCT = DRAIN_ZERO_THRESHOLD_PCT + 2
-LOW_QUOTA_MAX_CACHE_AGE_S = 45.0
+LOW_QUOTA_LIVE_PROBE_PCT = 15
+LOW_WEEKLY_LIVE_PROBE_PCT = 6
+LOW_QUOTA_MAX_CACHE_AGE_S = 20.0
+EMERGENCY_COOLDOWN_S = 15.0
+REACTIVE_QUARANTINE_TTL_S = 1800.0
+EMERGENCY_TRIGGER_REASONS = frozenset({
+    "weekly_exhausted",
+    "five_hour_exhausted",
+    "reactive_quota_reached",
+    "auth_relogin_required",
+    "auth_unavailable",
+    "active_slot_missing",
+})
 AUTO_SWITCH_BOUNCE_LOCK_FILE = "auto-switch-bounce.lock"
 USAGE_TIMEOUT_S = 12
 DEFAULT_AGY_BIN = str(Path.home() / ".local" / "bin" / "agy")
@@ -1818,17 +1828,18 @@ AGY_UNSUBMITTED_ATTACHMENT_RE = re.compile(
     re.IGNORECASE,
 )
 PROTECTED_TAB_PREFIXES = ("vermarkter", "design studio", "architekt", "senior-architekt", "eskalations-architekt")
-# AUTH-HEAL-1a: menschliche Diskussions-Tabs sind immer gesperrt, Architekten-Tabs nur beim 401-Grund.
+# AUTH-HEAL-1a / Auto-Switch: manuelle switch_epoch-Aufrufe schützen human/architekt-Tabs weiter;
+# im automatischen Kontowechsel und bei auth_401/quota_reached wechseln auch vermarkter & design studio.
 HUMAN_PROTECTED_TAB_PREFIXES = ("vermarkter", "design studio")
 ARCHITEKT_TAB_PREFIXES = ("architekt", "senior-architekt", "eskalations-architekt")
 BOUNCE_REASONS = ("switch_epoch", "auth_401", "quota_reached", "manual")
 QUOTA_SNAPSHOT_FILE = "quotas.json"
 QUOTA_MAX_AGE_S = 300.0
 ANTI_LOOP_COOLDOWN_S = 1800.0
-FOCUSED_IDLE_SETTLE_S = 60.0
+FOCUSED_IDLE_SETTLE_S = 30.0
 ANTI_LOOP_STATE_FILE = "bounce-state.json"
 ANTI_LOOP_LOCK_FILE = "bounce-state.lock"
-QUIET_RECHECK_S = 5.0
+QUIET_RECHECK_S = 2.0
 HARNESS_INFRA_NAMES = frozenset({"mcp", "language_server", "statusline.sh"})
 ACTIVE_TURN_RE = re.compile(r"esc to (?:interrupt|cancel)", re.IGNORECASE)
 ACTIVE_STATUS_RE = re.compile(r"esc to (?:interrupt|cancel)|\b[1-9]\d* task\(s\)|\brunning\b", re.IGNORECASE)
@@ -2134,8 +2145,9 @@ def _is_focused_clean_idle(
     active_descendants: list[dict[str, Any]],
     *,
     allow_idle_tasks: bool = False,
+    allow_human_tabs: bool = False,
 ) -> bool:
-    """Prüft, ob eine fokussierte Pane ruhig, entwurfsfrei und nicht menschlich geschützt ist."""
+    """Prüft, ob eine fokussierte Pane ruhig und entwurfsfrei ist."""
     status_busy = statusline_active_turn(screen) if allow_idle_tasks else statusline_active(screen)
     return (
         status in READY_PANE_STATUSES
@@ -2143,7 +2155,7 @@ def _is_focused_clean_idle(
         and not status_busy
         and not active_descendants
         and label is not None
-        and not human_protected_tab(label)
+        and (allow_human_tabs or not human_protected_tab(label))
     )
 
 
@@ -2156,7 +2168,7 @@ def _focused_idle_settled(
     now: float | None = None,
     dry_run: bool = False,
 ) -> tuple[bool, float]:
-    """Verfolgt die 60-s-Ruhefrist fokussierter Idle-Panes unter bounce-state.json['_focused_idle']."""
+    """Verfolgt die 30-s-Ruhefrist fokussierter Idle-Panes unter bounce-state.json['_focused_idle']."""
     current = time.time() if now is None else now
     if dry_run:
         if not is_clean_idle:
@@ -2232,6 +2244,130 @@ def _focused_idle_settled(
         return elapsed >= FOCUSED_IDLE_SETTLE_S, elapsed
     finally:
         os.close(fd)
+
+
+def _record_reactive_quarantine(
+    slot_id: str | None,
+    *,
+    weekly_pct: int | float | None,
+    five_hour_pct: int | float | None,
+    weekly_reset: str | None = None,
+    five_hour_reset: str | None = None,
+    now: float | None = None,
+) -> None:
+    """Merkt einen reaktiv erschöpften Slot gegen Ping-Pong (bindet an die betroffene Achse bis zum Reset)."""
+    if not slot_id:
+        return
+    current = time.time() if now is None else now
+    root = ensure_state()
+    fd = os.open(root / ANTI_LOOP_LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        data = _load_anti_loop_state()
+        q = data.get("_reactive_quarantine")
+        if not isinstance(q, dict):
+            q = {}
+        # Alte Einträge ohne niedrige Achse (nur TTL) aufräumen; Achsen-Quarantänen überdauern bis zum Reset (max. 7 Tage).
+        max_keep_s = 7 * DAY_S
+        q = {
+            sid: entry
+            for sid, entry in q.items()
+            if isinstance(entry, dict)
+            and isinstance(entry.get("ts"), (int, float))
+            and not isinstance(entry.get("ts"), bool)
+            and 0 <= (current - float(entry["ts"])) < max_keep_s
+        }
+        q[slot_id] = {
+            "ts": current,
+            "weekly_pct": weekly_pct,
+            "five_hour_pct": five_hour_pct,
+            "weekly_reset": weekly_reset,
+            "five_hour_reset": five_hour_reset,
+        }
+        data["_reactive_quarantine"] = q
+        atomic_write(
+            root / ANTI_LOOP_STATE_FILE,
+            (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+            owner_only=True,
+        )
+    finally:
+        os.close(fd)
+
+
+def _axis_recovered_after_quarantine(
+    old_pct: int | float | None,
+    cur_pct: int | float | None,
+    old_reset: Any,
+    cur_reset: Any,
+) -> bool:
+    """Prüft für eine bei Quarantäne-Eintrag niedrige Achse (<= 15 %), ob ein echter Reset/Anstieg erfolgte."""
+    r_old = iso_to_epoch(old_reset)
+    r_cur = iso_to_epoch(cur_reset)
+    if r_old is not None and r_cur is not None and (r_cur - r_old) > 3600:
+        return True
+    if cur_pct is not None and cur_pct > LOW_QUOTA_LIVE_PROBE_PCT:
+        if old_pct is None or cur_pct >= old_pct + 20:
+            return True
+    return False
+
+
+def _active_reactive_quarantined_slots(
+    accounts: list[dict[str, Any]],
+    lane: str,
+    now: float | None = None,
+) -> set[str]:
+    """Liefert Slots unter aktiver Reaktiv-Quarantäne.
+
+    Bindet an die bei Eintragung niedrige Achse (<= 15 %): hebt erst auf, wenn diese Achse wirklich resettet
+    oder > 15 % (+20 Punkte) gestiegen ist. Ohne niedrige Achse greift die TTL (1800 s).
+    """
+    current = time.time() if now is None else now
+    try:
+        data = _load_anti_loop_state()
+    except CliError:
+        return set()
+    q = data.get("_reactive_quarantine")
+    if not isinstance(q, dict) or not q:
+        return set()
+    by_id = {a.get("id"): a for a in accounts if isinstance(a, dict) and isinstance(a.get("id"), str)}
+    quarantined: set[str] = set()
+    for sid, entry in q.items():
+        if not isinstance(sid, str) or not isinstance(entry, dict):
+            continue
+        ts = entry.get("ts")
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+            continue
+        if current < float(ts):
+            continue
+        old_w = _finite_pct(entry.get("weekly_pct"))
+        old_h = _finite_pct(entry.get("five_hour_pct"))
+        w_was_low = old_w is not None and old_w <= LOW_QUOTA_LIVE_PROBE_PCT
+        h_was_low = old_h is not None and old_h <= LOW_QUOTA_LIVE_PROBE_PCT
+        acc = by_id.get(sid)
+        if acc is not None:
+            lane_data = (acc.get("lanes") or {}).get(lane) or {}
+            cur_w = _finite_pct(lane_data.get("weekly_pct"))
+            cur_h = _effective_five_hour_pct(lane_data)
+            cur_w_rst = lane_data.get("weekly_reset")
+            cur_h_rst = lane_data.get("five_hour_reset")
+            if w_was_low or h_was_low:
+                w_ok = (not w_was_low) or _axis_recovered_after_quarantine(
+                    old_w, cur_w, entry.get("weekly_reset"), cur_w_rst
+                )
+                h_ok = (not h_was_low) or _axis_recovered_after_quarantine(
+                    old_h, cur_h, entry.get("five_hour_reset"), cur_h_rst
+                )
+                if w_ok and h_ok:
+                    continue
+                if (current - float(ts)) >= 7 * DAY_S:
+                    continue
+                quarantined.add(sid)
+                continue
+        # Keine Achse war <= 15 % (z. B. manuelles --reactive-exhausted): zeitliche TTL greift.
+        if (current - float(ts)) < REACTIVE_QUARANTINE_TTL_S:
+            quarantined.add(sid)
+    return quarantined
 
 
 HEAL_PREVIEWS_HEALTHY = frozenset({"would_sync_or_current", "would_recover_clobber"})
@@ -2368,13 +2504,14 @@ def guard_blockers(
     allow_focused: bool,
     source: str | None,
     allow_architekt: bool = False,
+    allow_human_tabs: bool = False,
 ) -> tuple[list[str], dict[str, Any]]:
     """Gemeinsame Sieben-Bedingungen-Prüfung für Dry-Run, --yes und die Frischprüfung vor /exit."""
     blockers: list[str] = []
     # None heißt: Tab-Beschriftung nicht lesbar. Das ist kein Freibrief, sondern unbekannter Schutz (fail-closed).
     if label is None:
         blockers.append("tab_schutz_unbekannt")
-    if human_protected_tab(label):
+    if human_protected_tab(label) and not allow_human_tabs and reason not in {"auth_401", "quota_reached"}:
         blockers.append("protected_human_tab")
     elif architekt_tab(label) and not allow_architekt and reason not in {"auth_401", "quota_reached"}:
         blockers.append("protected_architekt_tab")
@@ -2502,6 +2639,7 @@ def plan_bounce(
     allow_default_model: bool = False,
     allow_large_db: bool = False,
     allow_architekt: bool = False,
+    allow_human_tabs: bool = False,
 ) -> dict[str, Any]:
     if reason not in BOUNCE_REASONS:
         raise CliError(f"Unbekannter --reason {reason!r}; erlaubt: {', '.join(BOUNCE_REASONS)}.", 2)
@@ -2565,7 +2703,7 @@ def plan_bounce(
     guard, details = guard_blockers(
         adapter, pane, root=root, pid=rec["pid"], conversation=conv if conv_ok else None, label=label,
         screen=screen, switch_epoch=switch_epoch, reason=reason, allow_focused=allow_focused, source=source,
-        allow_architekt=allow_architekt,
+        allow_architekt=allow_architekt, allow_human_tabs=allow_human_tabs,
     )
     blockers += guard
     if (
@@ -2598,6 +2736,7 @@ def plan_bounce(
         "allow_default_model": allow_default_model,
         "allow_large_db": allow_large_db,
         "allow_architekt": allow_architekt,
+        "allow_human_tabs": allow_human_tabs,
         "replay_msg_ids": replay_ids,
         "focused": pane.get("focused"),
         "active_descendants": details["active_descendants"],
@@ -2712,6 +2851,7 @@ def _fresh_blockers(adapter: AgyAdapter, plan: dict[str, Any], herdr: Any, root:
         screen=screen, switch_epoch=plan["switch_epoch"], reason=plan["reason"],
         allow_focused=plan["allow_focused"], source=plan["source"],
         allow_architekt=bool(plan.get("allow_architekt", False)),
+        allow_human_tabs=bool(plan.get("allow_human_tabs", False)),
     )
     blockers += guard
     expected_sha = plan.get("expected_focused_screen_sha256")
@@ -2723,6 +2863,7 @@ def _fresh_blockers(adapter: AgyAdapter, plan: dict[str, Any], herdr: Any, root:
                 screen,
                 fresh_label,
                 _details["active_descendants"],
+                allow_human_tabs=bool(plan.get("allow_human_tabs", False)),
             )
             _focused_idle_settled(
                 plan["pane_id"],
@@ -3285,8 +3426,10 @@ def _evaluate_auto_switch_decision(
     lane: str,
     *,
     reactive_exhausted: bool = False,
+    quarantined_slots: set[str] | None = None,
 ) -> dict[str, Any]:
     active_accounts = [a for a in accounts if isinstance(a, dict) and a.get("state") == ACTIVE]
+    quarantined = quarantined_slots or set()
 
     def _lane(acc: dict[str, Any]) -> dict[str, Any]:
         lanes = acc.get("lanes")
@@ -3366,7 +3509,13 @@ def _evaluate_auto_switch_decision(
             trigger = "reactive_quota_reached"
 
         others = [(idx, a) for idx, a in enumerate(active_accounts) if a.get("id") != active_slot and _ok(a)]
-        tier1 = [(idx, a) for idx, a in others if _reserve_healthy(a)]
+        non_q_others = [(idx, a) for idx, a in others if a.get("id") not in quarantined]
+        # Bei reactive_quota_reached nie auf einen ebenfalls bereits reaktiv gesperrten Slot zurückwechseln (Anti-Ping-Pong).
+        allow_quarantined_fallback = trigger != "reactive_quota_reached"
+        preferred_others = non_q_others if (non_q_others or not allow_quarantined_fallback) else others
+        tier1 = [(idx, a) for idx, a in preferred_others if _reserve_healthy(a)]
+        if not tier1 and allow_quarantined_fallback and non_q_others:
+            tier1 = [(idx, a) for idx, a in others if _reserve_healthy(a)]
         if tier1:
             _, best = min(
                 tier1,
@@ -3380,9 +3529,15 @@ def _evaluate_auto_switch_decision(
 
         tier2 = [
             (idx, a)
-            for idx, a in others
+            for idx, a in preferred_others
             if (_weekly(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT and (_five_hour(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT
         ]
+        if not tier2 and allow_quarantined_fallback and non_q_others:
+            tier2 = [
+                (idx, a)
+                for idx, a in others
+                if (_weekly(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT and (_five_hour(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT
+            ]
         if not tier2:
             return _result("all_slots_exhausted", trigger_reason=trigger)
 
@@ -3425,6 +3580,7 @@ def _evaluate_auto_switch_decision(
         (idx, a)
         for idx, a in enumerate(active_accounts)
         if a.get("id") != active_slot
+        and a.get("id") not in quarantined
         and _fefo_return_ready(a)
         and _reset(a) is not None
         and (active_reset is None or _reset(a) < active_reset)  # type: ignore[operator]
@@ -3616,6 +3772,7 @@ def _run_autoswitch_phase3_bounces(
                             label,
                             find_active_descendants(proc, int(stale["pid"])),
                             allow_idle_tasks=(detected_reason in {"quota_reached", "auth_401"}),
+                            allow_human_tabs=True,
                         )
                         if not is_clean_idle:
                             _focused_idle_settled(
@@ -3649,6 +3806,7 @@ def _run_autoswitch_phase3_bounces(
                     allow_default_model=True,
                     allow_large_db=True,
                     allow_architekt=True,
+                    allow_human_tabs=True,
                 )
             except CliError as exc:
                 bounces.append({"pane_id": pane_id, "pid": stale.get("pid"), "status": "error", "error": str(exc)})
@@ -3658,7 +3816,6 @@ def _run_autoswitch_phase3_bounces(
                     new_clean_idle = (
                         not plan.get("live_blockers")
                         and plan.get("tab_label") is not None
-                        and not plan.get("protected_human_tab")
                         and not plan.get("active_descendants")
                         and "active_statusline" not in plan["blockers"]
                     )
@@ -4011,11 +4168,14 @@ def cmd_auto_switch(
 
     needs_live_probe = force_probe or reactive_exhausted or bool(fresh_quota_panes) or not cache_ok
     if not needs_live_probe and cached_snap is not None:
+        cached_accounts = cached_snap["providers"][adapter.name]["accounts"]
+        prelim_quarantined = _active_reactive_quarantined_slots(cached_accounts, adapter.primary_lane)
         prelim = _evaluate_auto_switch_decision(
-            cached_snap["providers"][adapter.name]["accounts"],
+            cached_accounts,
             phase1_block.get("active_account"),
             adapter.primary_lane,
             reactive_exhausted=False,
+            quarantined_slots=prelim_quarantined,
         )
         if prelim["action"] != "stay_healthy":
             needs_live_probe = True
@@ -4069,6 +4229,7 @@ def cmd_auto_switch(
     skip_phase3 = False
     skip_phase3_reason = "registry_changed"
     quota_sync_error: str | None = None
+    quarantine_error: str | None = None
     t_switch_start: float | None = None
     started_at_utc: str | None = None
     old_weekly_before: int | float | None = None
@@ -4098,6 +4259,8 @@ def cmd_auto_switch(
                 cache_recheck_pending = False
                 stale_cache = not cache_ok_now
             if not stale_cache:
+                accounts_now = snapshot["providers"][adapter.name]["accounts"]
+                quarantined_slots = _active_reactive_quarantined_slots(accounts_now, adapter.primary_lane)
                 eff_reactive = reactive_exhausted
                 if (
                     not eff_reactive
@@ -4105,18 +4268,23 @@ def cmd_auto_switch(
                     and phase2_heal not in {"clobber_recovered", "would_recover_clobber"}
                 ):
                     live_w, live_h = _active_lane_pcts(
-                        snapshot["providers"][adapter.name]["accounts"],
+                        accounts_now,
                         block.get("active_account"),
                         adapter.primary_lane,
                     )
-                    # Nur reaktiv umschalten, wenn 5h unterhalb der 20%-FEFO-Rückkehrschwelle liegt (kein Ping-Pong).
-                    if live_h is not None and live_h <= LOW_QUOTA_LIVE_PROBE_PCT:
+                    # Bei drohendem Stopp (Weekly ODER 5h <= 15 %) sofort reaktiv umschalten;
+                    # FEFO-Ping-Pong wird über _reactive_quarantine verhindert.
+                    if (
+                        (live_w is not None and live_w <= LOW_QUOTA_LIVE_PROBE_PCT)
+                        or (live_h is not None and live_h <= LOW_QUOTA_LIVE_PROBE_PCT)
+                    ):
                         eff_reactive = True
                 eval_res = _evaluate_auto_switch_decision(
-                    snapshot["providers"][adapter.name]["accounts"],
+                    accounts_now,
                     block.get("active_account"),
                     adapter.primary_lane,
                     reactive_exhausted=eff_reactive,
+                    quarantined_slots=quarantined_slots,
                 )
                 trigger_reason = eval_res["trigger_reason"]
                 if eval_res["action"] != "switch":
@@ -4126,9 +4294,14 @@ def cmd_auto_switch(
                     validate_slot(target_slot or "")
                     last_switch = float(block.get("switch_epoch") or 0.0)
                     elapsed = (time.time() - last_switch) if last_switch > 0 else float("inf")
-                    if cooldown > 0 and last_switch > 0 and elapsed < cooldown:
+                    eff_cooldown = (
+                        min(cooldown, EMERGENCY_COOLDOWN_S)
+                        if (trigger_reason in EMERGENCY_TRIGGER_REASONS and target_slot not in quarantined_slots)
+                        else cooldown
+                    )
+                    if eff_cooldown > 0 and last_switch > 0 and elapsed < eff_cooldown:
                         decision = "cooldown_active"
-                        cooldown_remaining_s = round(max(0.0, cooldown - elapsed), 1)
+                        cooldown_remaining_s = round(max(0.0, eff_cooldown - elapsed), 1)
                     elif dry_run:
                         decision = "dry_run_would_switch"
                     else:
@@ -4136,10 +4309,30 @@ def cmd_auto_switch(
                         started_at_utc = utc_iso()
                         old_weekly_before = _finite_pct(eval_res.get("active_weekly_pct"))
                         old_five_hour_before = _finite_pct(eval_res.get("active_five_hour_pct"))
+                        old_acc_snap = next(
+                            (a for a in accounts_now if isinstance(a, dict) and a.get("id") == block.get("active_account")),
+                            None,
+                        )
+                        old_lane_snap = ((old_acc_snap or {}).get("lanes") or {}).get(adapter.primary_lane) or {}
                         info = _switch_slot_locked(adapter, target_slot)  # type: ignore[arg-type]
                         previous_account = info["previous"]
                         active_account = target_slot
                         current_switch_epoch = info["switch_epoch"]
+                        if trigger_reason == "reactive_quota_reached":
+                            try:
+                                _record_reactive_quarantine(
+                                    previous_account,
+                                    weekly_pct=old_weekly_before,
+                                    five_hour_pct=old_five_hour_before,
+                                    weekly_reset=old_lane_snap.get("weekly_reset"),
+                                    five_hour_reset=old_lane_snap.get("five_hour_reset"),
+                                )
+                            except (OSError, CliError) as exc:
+                                quarantine_error = str(exc)
+                                print(
+                                    f"llm-account: Warnung: Reaktiv-Quarantäne konnte nicht gespeichert werden: {exc}",
+                                    file=sys.stderr,
+                                )
                         # Der Wechsel selbst ist verbindlich; ein scheiternder Quota-Sync macht ihn nicht
                         # rückgängig, wird aber gemeldet und hebt die Bounces dieses Laufs auf.
                         try:
@@ -4246,6 +4439,7 @@ def cmd_auto_switch(
         "switch_epoch": current_switch_epoch,
         "cooldown_remaining_s": cooldown_remaining_s,
         "quota_sync_error": quota_sync_error,
+        "quarantine_error": quarantine_error,
         "bounces": bounces,
         "bounce_summary": bounce_summary,
     }
@@ -4265,6 +4459,7 @@ def autoswitch_timer_units(
     max_bounces: int,
 ) -> dict[str, str]:
     base = f"llm-account-{adapter.name}-autoswitch"
+    accuracy_s = 1 if interval <= 30 else 5
     timer_unit = (
         "[Unit]\n"
         f"Description=llm-account: Autonomer Kontowechsel-Takt für {adapter.name} (ohne inotify)\n\n"
@@ -4272,7 +4467,7 @@ def autoswitch_timer_units(
         "OnBootSec=30s\n"
         "OnActiveSec=30s\n"
         f"OnUnitActiveSec={interval}s\n"
-        "AccuracySec=5s\n"
+        f"AccuracySec={accuracy_s}s\n"
         f"Unit={base}.service\n\n"
         "[Install]\n"
         "WantedBy=timers.target\n"
