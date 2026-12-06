@@ -1921,3 +1921,249 @@ def test_low_quota_cache_older_than_45s_forces_live_probe_and_switches_immediate
     assert out["decision"] == "switched"
     assert out["target_slot"] == "acc1"
     assert out["trigger_reason"] == "five_hour_exhausted"
+
+
+# ---------------------------------------------------------------------------
+# Regressionstests: Fr/Sa-Vorfall (Idle-Timer-Trap, Quota-Erkennung, Reaktiv-Switch,
+# Observability, 5s-Heal-Accuracy)
+# ---------------------------------------------------------------------------
+
+TIMER_IDLE_SCREEN = (
+    "────────────────────────────────────────────────────────────────────────────\n"
+    "> \n"
+    "────────────────────────────────────────────────────────────────────────────\n"
+    "  ● [13:46:40] 3m timer running\n"
+    "────────────────────────────────────────────────────────────────────────────\n"
+    "? for shortcuts                    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks\n"
+    "~/projects/sanctum-os (main*) | ░░░░░ 8% (80k) | 5h 93% · W 98%\n"
+)
+
+CRON_IDLE_SCREEN = (
+    "────────────────────────────────────────────────────────────────────────────\n"
+    "> \n"
+    "────────────────────────────────────────────────────────────────────────────\n"
+    "  ● [01:09:00] */15 * * * * cron running\n"
+    "────────────────────────────────────────────────────────────────────────────\n"
+    "? for shortcuts                    auto · Gemini 4 Carbon · medium · 1 task(s) · /tasks\n"
+)
+
+REAL_TASK_SCREEN = (
+    "────────────────────────────────────────────────────────────────────────────\n"
+    "> \n"
+    "────────────────────────────────────────────────────────────────────────────\n"
+    "  ● [13:43:25] /home/simon/projects/subagent-dispatcher/subagent-dispatch --route complex running\n"
+    "────────────────────────────────────────────────────────────────────────────\n"
+    "? for shortcuts                    auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n"
+)
+
+ACTIVE_CANCEL_SCREEN = (
+    "────────────────────────────────────────────────────────────────────────────\n"
+    "> \n"
+    "────────────────────────────────────────────────────────────────────────────\n"
+    "esc to cancel                      auto · Gemini 4 Neon · high\n"
+)
+
+
+def test_quota_reached_rescues_stale_pane_with_idle_schedule_timer_and_blocks_real_turn(world, fake_chat):
+    """Fr/Sa-Regression (sherlock Gen 10 / #298 / #380): 1 task(s)-Timer darf quota_reached-Rettung nicht blocken."""
+    _p0_switch_world(world)
+    add_agy(world.proc, 4101, "w1:p1", conv=_conv_uuid(1), model=MODEL, start_epoch=BTIME + 100, cwd=world.cwd)
+    add_agy(world.proc, 4102, "w1:p2", conv=_conv_uuid(2), model=MODEL, start_epoch=BTIME + 200, cwd=world.cwd)
+
+    quota_with_timer = (
+        "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 81h44m59s.\n"
+        + CRON_IDLE_SCREEN
+    )
+    quota_with_active_turn = (
+        "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 81h44m59s.\n"
+        + ACTIVE_CANCEL_SCREEN
+    )
+    panes = [
+        {**pane(pane_id="w1:p1", conv=_conv_uuid(1), status="done"), "tab_id": "t1", "focused": False},
+        {**pane(pane_id="w1:p2", conv=_conv_uuid(2), status="done"), "tab_id": "t2", "focused": False},
+    ]
+    herdr = _make_p0_herdr(
+        world,
+        panes,
+        {"t1": "sherlock (Gen 10)", "t2": "bauer"},
+        screens={"w1:p1": quota_with_timer, "w1:p2": quota_with_active_turn},
+        exit_pids={"w1:p1": 4101},
+    )
+
+    # Erst p2 prüfen (noch kein working.marker): esc to cancel blockt auch bei quota_reached fail-closed.
+    plan_p2 = la.plan_bounce(
+        world.env.adapter,
+        "w1:p2",
+        herdr,
+        proc=world.proc,
+        reason="quota_reached",
+        source="auto_switch",
+        allow_default_model=True,
+        allow_large_db=True,
+        allow_architekt=True,
+    )
+    assert "active_statusline" in plan_p2["blockers"]
+
+    out = json.loads(la.cmd_auto_switch(world.env.adapter, as_json=True, quiet_recheck=0.0, herdr=herdr))
+    by_pane = {b["pane_id"]: b for b in out["bounces"]}
+    assert by_pane["w1:p1"]["status"] == "ok"
+    assert by_pane["w1:p1"]["wakeup_status"] == "working_seen"
+    assert by_pane["w1:p2"]["status"] == "skipped"
+
+
+def test_switch_epoch_bounces_idle_timer_only_pane_with_timer_wakeup_and_blocks_real_running_task(world, fake_chat):
+    """Reine Leerlauf-Timer (spock/sherlock) werden proaktiv mit Timer-Weckruf gebounced; echte Tasks bleiben gesperrt."""
+    _p0_switch_world(world)
+    add_agy(world.proc, 4101, "w1:p1", conv=_conv_uuid(1), model=MODEL, start_epoch=BTIME + 100, cwd=world.cwd)
+    add_agy(world.proc, 4102, "w1:p2", conv=_conv_uuid(2), model=MODEL, start_epoch=BTIME + 200, cwd=world.cwd)
+
+    assert la.is_idle_timer_only_statusline(TIMER_IDLE_SCREEN) is True
+    assert la.is_idle_timer_only_statusline(CRON_IDLE_SCREEN) is True
+    assert la.is_idle_timer_only_statusline(REAL_TASK_SCREEN) is False
+    assert la.is_idle_timer_only_statusline(ACTIVE_CANCEL_SCREEN) is False
+
+    panes = [
+        {**pane(pane_id="w1:p1", conv=_conv_uuid(1), status="done"), "tab_id": "t1", "focused": False},
+        {**pane(pane_id="w1:p2", conv=_conv_uuid(2), status="done"), "tab_id": "t2", "focused": False},
+    ]
+    herdr = _make_p0_herdr(
+        world,
+        panes,
+        {"t1": "spock (Gen 6)", "t2": "senior-architekt"},
+        screens={"w1:p1": TIMER_IDLE_SCREEN, "w1:p2": REAL_TASK_SCREEN},
+        exit_pids={"w1:p1": 4101},
+    )
+
+    # Erst p2 prüfen (vor working.marker): echte laufende Tasks bleiben durch active_statusline gesperrt.
+    plan_p2 = la.plan_bounce(
+        world.env.adapter,
+        "w1:p2",
+        herdr,
+        proc=world.proc,
+        reason="switch_epoch",
+        allow_default_model=True,
+        allow_large_db=True,
+        allow_architekt=True,
+    )
+    assert "active_statusline" in plan_p2["blockers"]
+
+    out = json.loads(la.cmd_auto_switch(world.env.adapter, as_json=True, quiet_recheck=0.0, herdr=herdr))
+    by_pane = {b["pane_id"]: b for b in out["bounces"]}
+    assert by_pane["w1:p1"]["status"] == "ok"
+    assert by_pane["w1:p1"]["wakeup_status"] == "working_seen"
+    assert "In-Process-Timer" in fake_chat.log.read_text(encoding="utf-8")
+    assert by_pane["w1:p2"]["status"] == "skipped"
+
+
+def test_focused_quota_reached_with_idle_timer_rescues_immediately(world, fake_chat):
+    """Auch eine fokussierte Pane mit 1 task(s)-Timer muss bei quota_reached sofort gerettet werden."""
+    _p0_switch_world(world)
+    add_agy(world.proc, 4101, "w1:p1", conv=_conv_uuid(1), model=MODEL, start_epoch=BTIME + 100, cwd=world.cwd)
+    quota_screen = "Individual quota reached. Resets in 79h.\n" + TIMER_IDLE_SCREEN
+    panes = [{**pane(pane_id="w1:p1", conv=_conv_uuid(1), status="done"), "tab_id": "t1", "focused": True}]
+    herdr = _make_p0_herdr(
+        world,
+        panes,
+        {"t1": "sherlock (Gen 10)"},
+        screens={"w1:p1": quota_screen},
+        exit_pids={"w1:p1": 4101},
+    )
+
+    out = json.loads(la.cmd_auto_switch(world.env.adapter, as_json=True, quiet_recheck=0.0, herdr=herdr))
+    assert out["bounces"][0]["status"] == "ok"
+    assert out["bounces"][0]["wakeup_status"] == "working_seen"
+
+
+def test_quota_reached_evidence_covers_third_party_and_model_limit_without_false_primary_trigger():
+    """Third-party quota reached zählt als Pane-Bounce-Beleg, aber NICHT als primärer Gemini-Switch-Auslöser."""
+    tp_screen = "Third-party quota reached. Resets in 90h7m1s.\n" + "\n".join(f"line {i}" for i in range(16)) + "\n"
+    model_screen = "Model quota limit exceeded. Please try again later.\n" + EMPTY_SCREEN
+    assert la.quota_reached_evidence(tp_screen) is True
+    assert la.primary_quota_reached_evidence(tp_screen) is False
+    assert la.quota_reached_evidence(model_screen) is True
+    assert la.primary_quota_reached_evidence(model_screen) is True
+
+
+def test_auto_switch_detects_fresh_pane_quota_reached_bypasses_cache_and_avoids_ping_pong(world):
+    """Frische Pane auf aktivem Konto mit Individual quota reached umgeht 180s-Cache und wechselt ohne Ping-Pong."""
+    env = world.env
+    switch_epoch = int(time.time()) - 600
+    _setup_two_slots(env, active="acc2", switch_epoch=float(switch_epoch))
+    _write_quotas(
+        env,
+        active="acc2",
+        switch_epoch=float(switch_epoch),
+        updated_epoch=time.time() - 10,  # frischer Cache (10s <= 180s), meldet noch 50%
+        accounts=[
+            _acc_entry("acc1", weekly_pct=96, five_hour_pct=91, weekly_reset=RESET_LATER, is_active=False),
+            _acc_entry("acc2", weekly_pct=50, five_hour_pct=50, weekly_reset=RESET_EARLIER, is_active=True),
+        ],
+    )
+    # Frischer Prozess (gestartet NACH switch_epoch) läuft bereits auf acc2 und meldet Individual quota reached
+    add_agy(world.proc, 5101, "w1:p1", conv=_conv_uuid(1), model=MODEL, start_epoch=switch_epoch + 60, cwd=world.cwd)
+    fresh_quota_screen = "Individual quota reached. Please upgrade.\n" + EMPTY_SCREEN
+    herdr = FakeHerdr([pane(pane_id="w1:p1", conv=_conv_uuid(1))], screen=fresh_quota_screen)
+
+    # Fall 1: Live-Probe bestätigt noch gesundes 5h=60% -> KEIN Falschwechsel (kein Ping-Pong!)
+    set_usage(env, {
+        "a@example.test": tsv(91, 96, 91, 96, resetw=RESET_LATER),
+        "b@example.test": tsv(60, 80, 60, 80, resetw=RESET_EARLIER),
+    })
+    out_healthy = json.loads(la.cmd_auto_switch(env.adapter, as_json=True, quiet_recheck=0.0, herdr=herdr))
+    assert out_healthy["probe_used"] is True
+    assert out_healthy["decision"] == "stay_healthy"
+
+    # Fall 2: Live-Probe bestätigt enges 5h=6% (<= 10%, unterhalb 20%-FEFO-Rückkehr) -> sofortiger Reaktiv-Switch!
+    _write_quotas(
+        env,
+        active="acc2",
+        switch_epoch=switch_epoch,
+        updated_epoch=time.time() - 10,
+        accounts=[
+            _acc_entry("acc1", weekly_pct=96, five_hour_pct=91, weekly_reset=RESET_LATER, is_active=False),
+            _acc_entry("acc2", weekly_pct=50, five_hour_pct=50, weekly_reset=RESET_EARLIER, is_active=True),
+        ],
+    )
+    set_usage(env, {
+        "a@example.test": tsv(91, 96, 91, 96, resetw=RESET_LATER),
+        "b@example.test": tsv(6, 50, 6, 50, resetw=RESET_EARLIER),
+    })
+    out_switch = json.loads(la.cmd_auto_switch(env.adapter, as_json=True, quiet_recheck=0.0, herdr=herdr))
+    assert out_switch["probe_used"] is True
+    assert out_switch["decision"] == "switched"
+    assert out_switch["target_slot"] == "acc1"
+    assert out_switch["trigger_reason"] == "reactive_quota_reached"
+
+
+def test_autoswitch_text_output_reports_skipped_bounce_reasons():
+    """Journal-Ausgabe zeigt konkret, warum veraltete Panes übersprungen wurden (statt blindem 0/6)."""
+    res = {
+        "decision": "stay_healthy",
+        "active_account": "acc1",
+        "previous_account": "acc1",
+        "target_slot": None,
+        "trigger_reason": None,
+        "cooldown_remaining_s": 0.0,
+        "quota_sync_error": None,
+        "bounces": [
+            {"pane_id": "w1:p1", "status": "skipped", "blockers": ["protected_human_tab"]},
+            {"pane_id": "w1:p2", "status": "skipped", "blockers": ["protected_human_tab"]},
+            {"pane_id": "w1:p3", "status": "skipped", "blockers": ["active_statusline"]},
+        ],
+        "bounce_summary": {"enabled": True, "stale_count": 3, "executed": 0},
+    }
+    text = la._format_autoswitch_result(res, as_json=False)
+    assert text == (
+        "Auto-Switch: stay_healthy (aktiv: acc1). "
+        "Bounces: 0/3 (übersprungen: 2x protected_human_tab, 1x active_statusline)."
+    )
+
+
+def test_heal_timer_units_uses_1s_accuracy_for_short_interval(env):
+    """Kurzer Heal-Takt (<= 10 s) senkt AccuracySec auf 1 s; längere Takte behalten 5 s."""
+    short_timer = la.heal_timer_units(env.adapter, 5)["llm-account-agy-heal.timer"]
+    long_timer = la.heal_timer_units(env.adapter, 30)["llm-account-agy-heal.timer"]
+    assert "OnUnitActiveSec=5s" in short_timer
+    assert "AccuracySec=1s" in short_timer
+    assert "OnUnitActiveSec=30s" in long_timer
+    assert "AccuracySec=5s" in long_timer
