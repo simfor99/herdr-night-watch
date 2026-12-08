@@ -81,6 +81,11 @@ DRAIN_PROTECTED_PROCESS_NAMES = frozenset({
 DRAIN_WARN_BETREFF = "Automatischer Kontowechsel in 3 Minuten"
 DRAIN_HANDOVER_BETREFF = "Kontowechsel abgeschlossen — Hintergrundprozess(e) gestoppt"
 DRAIN_ESCALATION_BETREFF = "Blockierte Alt-Pane beim AGY-Kontowechsel"
+# Obergrenze für regulär arbeitende Panes bei switch_epoch: Zombie-Working fällt auf, reguläre Arbeit nicht alle 15 Min. an nr1.
+WORKING_SWITCH_ESCALATE_AFTER_S = 3600.0
+ROLLEN_JSON_DEFAULT = Path.home() / ".local" / "state" / "herdr" / "rollen.json"
+SUPERSEDED_REDIRECT_TTL_S = 7 * 86400
+SUPERSEDED_LABEL_PREFIX = "[abgelöst]"
 USAGE_TIMEOUT_S = 12
 DEFAULT_AGY_BIN = str(Path.home() / ".local" / "bin" / "agy")
 DEFAULT_STATE_DIR = "~/.local/state/llm-accounts"
@@ -2958,6 +2963,69 @@ def briefkasten_unread(pane_id: str) -> int | None:
         return None
 
 
+def _load_rollen_registry_safe(rollen_path: Path | None = None) -> dict[str, Any]:
+    """Liest rollen.json; bei fehlender, verlinkter, unlesbarer oder nicht-objektförmiger Datei liefert das `{}`."""
+    path = Path(rollen_path or os.environ.get("HERDR_ROLLEN_PATH") or ROLLEN_JSON_DEFAULT).expanduser()
+    try:
+        if path.is_symlink() or not path.is_file():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _parse_iso_epoch(value: Any) -> float | None:
+    """ISO-8601-Zeitstempel als Epoche; alles Unlesbare liefert None."""
+    from datetime import datetime, timezone
+
+    if isinstance(value, bool) or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _is_superseded_pane(
+    pane_id: str,
+    label: str | None = None,
+    *,
+    rollen_data: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> bool:
+    """True für eine abgelöste Alt-Pane: `[abgelöst]`-Tab oder gültiger pane_redirects-Eintrag (inkl. Rollback-Schutz).
+
+    Fail-safe: Ohne belastbares Label und ohne lesbares Redirect-Ziel ist eine Pane nie abgelöst.
+    """
+    if isinstance(label, str) and label.strip().lower().startswith(SUPERSEDED_LABEL_PREFIX):
+        return True
+    data = rollen_data if isinstance(rollen_data, dict) else _load_rollen_registry_safe()
+    redirects = data.get("pane_redirects")
+    entry = redirects.get(pane_id) if isinstance(redirects, dict) else None
+    if not isinstance(entry, dict):
+        return False
+    to_pane = str(entry.get("to_pane_id") or "").strip()
+    if not to_pane or to_pane == pane_id:
+        return False
+    eff_now = time.time() if now is None else now
+    bis_ts = _parse_iso_epoch(entry.get("bis"))
+    if bis_ts is not None and (eff_now - bis_ts) > SUPERSEDED_REDIRECT_TTL_S:
+        return False
+    # Rollback-Schutz: Die Pane läuft wieder als aktive Rolle.
+    rollen = data.get("rollen")
+    for role_info in (rollen.values() if isinstance(rollen, dict) else rollen if isinstance(rollen, list) else ()):
+        if isinstance(role_info, dict) and role_info.get("pane_id") == pane_id:
+            return False
+    return True
+
+
 def guard_blockers(
     adapter: AgyAdapter,
     pane: dict[str, Any],
@@ -2977,6 +3045,9 @@ def guard_blockers(
     # None heißt: Tab-Beschriftung nicht lesbar (fail-closed: Tab-Zustand unbekannt).
     if label is None:
         blockers.append("tab_schutz_unbekannt")
+    # Ablöste Alt-Panes werden weder direkt noch vor /exit angefasst: Weckruf und Drain würden bei Nachfolgern landen.
+    if _is_superseded_pane(str(pane.get("pane_id") or ""), label):
+        blockers.append("superseded_pane")
     if reason in {"auth_401", "quota_reached"} and not source:
         blockers.append("zielbindung_quelle_fehlt")
     if reason == "auth_401" and not auth_401_evidence(screen):
@@ -3280,9 +3351,11 @@ def execute_bounce(adapter: AgyAdapter, plan: dict[str, Any], herdr: Any, *, pro
                 wakeup_msg: str | None = f"{wakeup_text} {timer_msg}"
             else:
                 wakeup_msg = wakeup_text or timer_msg
+            # Kontowechsel-Bounces wecken dringend; reine Leerlauf-Timer-Bounces bleiben im normalen Takt.
             result.update(_wakeup(herdr, pane_id, ready_timeout_s, work_timeout_s, poll_s,
                                   replay_msg_ids=plan["replay_msg_ids"], cwd=plan.get("cwd"),
-                                  wakeup_text=wakeup_msg))
+                                  wakeup_text=wakeup_msg,
+                                  ring_class="dringend" if plan["reason"] in {"quota_reached", "auth_401"} else "normal"))
         else:
             result.update({"wakeup_sent": False, "wakeup_status": "disabled"})
     log_event(
@@ -3413,8 +3486,13 @@ def _send_herdr_message(
     cwd: str | None = None,
     no_ring: bool = True,
     timeout_s: float = 15.0,
+    direkt: bool = False,
+    ring_class: str | None = None,
 ) -> tuple[bool, str]:
-    """Dünner, non-blocking herdr_chat.py send --durable-Helper ohne READY_PANE_STATUSES-/working_seen-Poller."""
+    """Dünner, non-blocking herdr_chat.py send --durable-Helper ohne READY_PANE_STATUSES-/working_seen-Poller.
+
+    `direkt` umgeht pane_redirects und gehört an physische pane_id-Ziele; Aliasziele wie `nr1` behalten die Umleitung.
+    """
     safe_cwd = _wakeup_safe_cwd(cwd)
     chat_bin = os.environ.get("HERDR_CHAT_BIN") or HERDR_CHAT_DEFAULT
     argv = ([sys.executable] if chat_bin.endswith(".py") else []) + [
@@ -3433,6 +3511,10 @@ def _send_herdr_message(
     ]
     if no_ring:
         argv.append("--no-ring")
+    if direkt:
+        argv.append("--direkt")
+    if ring_class:
+        argv.extend(["--ring-class", str(ring_class)])
     argv.extend([target, text])
     try:
         sent = subprocess.run(
@@ -3455,8 +3537,12 @@ def _send_herdr_message(
 
 def _wakeup(herdr: Any, pane_id: str, ready_timeout_s: float, work_timeout_s: float, poll_s: float,
             replay_msg_ids: list[str] | None = None, *, cwd: str | None = None,
-            wakeup_text: str | None = None) -> dict[str, Any]:
-    """Weckruf nach dem Kontowechsel: erst auf idle warten, Banner wegdrücken, dann über herdr_chat senden."""
+            wakeup_text: str | None = None, ring_class: str = "normal") -> dict[str, Any]:
+    """Weckruf nach dem Kontowechsel: erst auf idle warten, Banner wegdrücken, dann über herdr_chat senden.
+
+    `--direkt` und eine explizite `--ring-class` gehören zu jedem Weckruf: Die Pane ist frisch gestartet und physisch
+    bekannt, und ohne Klingelklasse landet die Nachricht bei aktivem stage_c_ring im Digest statt im Vordergrund.
+    """
     # Ein Fehler beim Beobachten ist getrennt vom Versand zu melden. Der Neustart ist zu diesem Zeitpunkt bereits
     # abgeschlossen, deshalb darf eine herdr-Störung hier nicht als gescheiterter Bounce erscheinen.
     sent_ok = False
@@ -3488,6 +3574,9 @@ def _wakeup(herdr: Any, pane_id: str, ready_timeout_s: float, work_timeout_s: fl
             WAKEUP_SENDER_LABEL,
             "--worktree",
             safe_cwd,
+            "--direkt",
+            "--ring-class",
+            ring_class,
             pane_id,
             text,
         ]
@@ -4221,6 +4310,7 @@ def _flush_pending_handovers_if_any() -> int:
                 cwd=info.get("cwd"),
                 no_ring=True,
                 timeout_s=5.0,
+                direkt=True,
             )
             if ok:
                 pending.pop(pid_key, None)
@@ -4250,8 +4340,13 @@ def _record_and_maybe_escalate_blocked_pane(
     active_descendants: list[dict[str, Any]],
     cwd: str | None,
     extra_detail: str | None = None,
+    pane_status: str | None = None,
 ) -> bool:
-    """Erfasst eine blockierte Stale-Pane in blocked_state und eskaliert dedupliziert an nr1."""
+    """Erfasst eine blockierte Stale-Pane in blocked_state und eskaliert dedupliziert an nr1.
+
+    Eine regulär arbeitende Pane bei switch_epoch ohne Kindprozesse eskaliert erst nach
+    WORKING_SWITCH_ESCALATE_AFTER_S; urgent, Kindprozesse und Zombie-Working bleiben bei DRAIN_ESCALATE_AFTER_S.
+    """
     now = time.time()
     blocked_map = blocked_state.setdefault("blocked", {})
     existing = blocked_map.get(pane_id) if isinstance(blocked_map.get(pane_id), dict) else {}
@@ -4289,8 +4384,16 @@ def _record_and_maybe_escalate_blocked_pane(
     if extra_detail:
         entry["detail"] = extra_detail
 
+    # Regulär arbeitende Panes bei switch_epoch sind kein Hänger: erst nach 60 Min. eskalieren (Zombie-Working).
+    is_regular_working_switch = (
+        severity == "stale"
+        and detected_reason == "switch_epoch"
+        and pane_status == "working"
+        and not active_descendants
+    )
+    escalate_after = WORKING_SWITCH_ESCALATE_AFTER_S if is_regular_working_switch else DRAIN_ESCALATE_AFTER_S
     should_escalate = escalated_at is None and (
-        severity == "urgent" or (now - first_seen) >= DRAIN_ESCALATE_AFTER_S
+        severity == "urgent" or (now - first_seen) >= escalate_after
     )
     if should_escalate:
         lbl = tab_label or pane_id
@@ -4432,6 +4535,7 @@ def _attempt_drain_bounce(
                 betreff=DRAIN_WARN_BETREFF,
                 cwd=plan.get("cwd"),
                 no_ring=True,
+                direkt=True,
             )
             if ok:
                 announcements[pane_id] = {
@@ -4709,6 +4813,7 @@ def _run_autoswitch_phase3_bounces(
             return AUTO_SWITCH_WALLCLOCK_BUDGET_S - (time.monotonic() - run_started)
 
         role_maps, role_map_error = _load_hugo_role_maps_checked()
+        rollen_data = _load_rollen_registry_safe()
         tab_labels: dict[str, str | None] = {}
         candidates: list[tuple[int, int, float, int, dict[str, Any], str, str]] = []
         for stale in sorted_panes:
@@ -4719,6 +4824,23 @@ def _run_autoswitch_phase3_bounces(
             if _remaining_s() <= 0:
                 stopped_reason = "wallclock_budget_reached"
                 break
+            pane_info_cand = panes_by_id.get(pane_id)
+            cand_tab_id = (pane_info_cand or {}).get("tab_id") or stale.get("tab_id")
+            if cand_tab_id and cand_tab_id not in tab_labels:
+                try:
+                    tab_labels[cand_tab_id] = herdr_cli.tab_label(cand_tab_id)
+                except Exception:
+                    tab_labels[cand_tab_id] = None
+            cand_label = tab_labels.get(cand_tab_id) if cand_tab_id else None
+            # Ablöste Alt-Panes werden vor jedem Screen-Lesekopf übersprungen: kein Bounce, kein Drain, keine Eskalation.
+            if _is_superseded_pane(pane_id, cand_label, rollen_data=rollen_data):
+                bounces.append({
+                    "pane_id": pane_id,
+                    "pid": stale.get("pid"),
+                    "status": "skipped",
+                    "reason": "superseded_pane",
+                })
+                continue
             try:
                 screen = herdr_cli.screen_text(pane_id)
             except CliError as exc:
@@ -4730,14 +4852,6 @@ def _run_autoswitch_phase3_bounces(
                 priority, detected_reason = 1, "auth_401"
             else:
                 priority, detected_reason = 2, "switch_epoch"
-            pane_info_cand = panes_by_id.get(pane_id)
-            cand_tab_id = (pane_info_cand or {}).get("tab_id") or stale.get("tab_id")
-            if cand_tab_id and cand_tab_id not in tab_labels:
-                try:
-                    tab_labels[cand_tab_id] = herdr_cli.tab_label(cand_tab_id)
-                except Exception:
-                    tab_labels[cand_tab_id] = None
-            cand_label = tab_labels.get(cand_tab_id) if cand_tab_id else None
             _cand_stem, cand_profile = resolve_role_profile(cand_label, role_maps=role_maps)
             candidates.append((
                 priority,
@@ -4871,6 +4985,7 @@ def _run_autoswitch_phase3_bounces(
                         blockers=list(plan["live_blockers"]) + list(plan.get("blockers") or []),
                         active_descendants=plan.get("active_descendants") or [],
                         cwd=plan.get("cwd"),
+                        pane_status=plan.get("pane_status"),
                     ) or blocked_dirty
                 bounces.append({
                     "pane_id": pane_id,
@@ -4936,6 +5051,7 @@ def _run_autoswitch_phase3_bounces(
                         active_descendants=plan.get("active_descendants") or [],
                         cwd=plan.get("cwd"),
                         extra_detail=extra_detail,
+                        pane_status=plan.get("pane_status"),
                     ) or blocked_dirty
                 skip_entry: dict[str, Any] = {
                     "pane_id": pane_id,
@@ -5220,9 +5336,28 @@ def _detect_fresh_active_quota_reached(
             screen = herdr_cli.screen_text(pane_id)
         except CliError:
             continue
-        if primary_quota_reached_evidence(screen):
-            matched.append(pane_id)
+        if not primary_quota_reached_evidence(screen):
+            continue
+        # Nur bei Treffer (best-effort): Ein `[abgelöst]`-Alt-Screen meldet eine alte Kontosperre des Vorgängers.
+        if _fresh_tab_label_is_superseded(herdr_cli, pane_id, rec.get("tab_id")):
+            continue
+        matched.append(pane_id)
     return matched
+
+
+def _fresh_tab_label_is_superseded(herdr_cli: Any, pane_id: str, proc_tab_id: str | None) -> bool:
+    """True nur bei einem lesbaren `[abgelöst]`-Tab; jeder Lesefehler blockt die frische Pane nicht."""
+    tab_id = proc_tab_id
+    try:
+        if not tab_id:
+            pane = next((p for p in herdr_cli.pane_list() if p.get("pane_id") == pane_id), None)
+            tab_id = (pane or {}).get("tab_id")
+        if not tab_id:
+            return False
+        label = herdr_cli.tab_label(tab_id)
+    except Exception:
+        return False
+    return _is_superseded_pane(pane_id, label, rollen_data={})
 
 
 def _active_lane_pcts(
