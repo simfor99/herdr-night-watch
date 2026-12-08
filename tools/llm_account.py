@@ -24,6 +24,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -58,6 +59,28 @@ EMERGENCY_TRIGGER_REASONS = frozenset({
     "active_slot_missing",
 })
 AUTO_SWITCH_BOUNCE_LOCK_FILE = "auto-switch-bounce.lock"
+BLOCKED_STALE_FILE = "blocked-stale.json"
+BLOCKED_STALE_SCHEMA = "llm-account-blocked-stale-v1"
+DRAIN_GRACE_SECONDS = 180.0
+DRAIN_MIN_CHILD_AGE_S = 120.0
+DRAIN_QUIESCENCE_SAMPLE_S = 2.0
+DRAIN_QUIESCENCE_MAX_CPU_DELTA_S = 0.1
+DRAIN_SIGTERM_WAIT_S = 5.0
+DRAIN_STATUSLINE_SETTLE_S = 3.0
+DRAIN_ESCALATE_AFTER_S = 900.0
+DRAIN_PROTECTED_PROCESS_NAMES = frozenset({
+    "agy",
+    "claude",
+    "codex",
+    "subagent-dispatch",
+    "git",
+    "dpkg",
+    "apt",
+    "apt-get",
+})
+DRAIN_WARN_BETREFF = "Automatischer Kontowechsel in 3 Minuten"
+DRAIN_HANDOVER_BETREFF = "Kontowechsel abgeschlossen — Hintergrundprozess(e) gestoppt"
+DRAIN_ESCALATION_BETREFF = "Blockierte Alt-Pane beim AGY-Kontowechsel"
 USAGE_TIMEOUT_S = 12
 DEFAULT_AGY_BIN = str(Path.home() / ".local" / "bin" / "agy")
 DEFAULT_STATE_DIR = "~/.local/state/llm-accounts"
@@ -1174,6 +1197,10 @@ def _switch_slot_locked(adapter: AgyAdapter, slot: str) -> dict[str, Any]:
         install_profile_to_live(adapter, pdir)
         block["active_account"] = slot
         if not unchanged:
+            if previous and previous != slot:
+                block["previous_account"] = previous
+                if block.get("switch_epoch") is not None:
+                    block["previous_switch_epoch"] = block.get("switch_epoch")
             block["switch_epoch"] = time.time()  # unveränderte Panes dürfen nicht als veraltet gelten
         save_registry(reg)
     except BaseException:
@@ -1687,6 +1714,19 @@ def cmd_status(adapter: AgyAdapter, as_json: bool, write_quotas: bool) -> str:
         )
     eff = prov["effective"]["lanes"][adapter.primary_lane]
     lines.append(f"Empfehlung (FEFO): {eff['recommended_slot_fefo'] or '-'}")
+    blocked_state = _load_blocked_stale_state()
+    blocked_map = blocked_state.get("blocked") or {}
+    handover_map = blocked_state.get("pending_handover") or {}
+    if blocked_map:
+        lines.append(f"Blockierte Alt-Panes ({len(blocked_map)}):")
+        for pid_key, info in sorted(blocked_map.items()):
+            lbl = info.get("tab_label") or pid_key
+            reasons = ", ".join(str(b) for b in (info.get("blockers") or [])) or str(info.get("reason") or "blocked")
+            lines.append(f"  {lbl} ({pid_key}): {reasons}")
+    if handover_map:
+        lines.append(f"Offene Drain-Handovers ({len(handover_map)}):")
+        for pid_key, info in sorted(handover_map.items()):
+            lines.append(f"  {pid_key}: status={info.get('status')}")
     return "\n".join(lines)
 
 
@@ -2101,31 +2141,77 @@ def _is_harness_infra(name: str, argv: list[str]) -> bool:
     )
 
 
-def _describe_descendant(root: Path, pid: int, btime: int, ticks: int, now: float) -> dict[str, Any] | None:
+def _read_proc_io_write_bytes(entry: Path) -> int | None:
+    try:
+        for line in (entry / "io").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("write_bytes:"):
+                val = line.split(":", 1)[1].strip()
+                if val.isdigit():
+                    return int(val)
+    except OSError:
+        return None
+    return None
+
+
+def _read_proc_identity(root: Path, pid: int) -> tuple[int | None, int | None]:
+    """Liest (pgid, start_ticks) aus /proc/<pid>/stat für PID-Reuse- und PGID-Schutz."""
+    entry = root / str(pid)
+    try:
+        raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        fields = raw[raw.rfind(")") + 2:].split()
+        pgid = int(fields[2])
+        start_ticks = int(fields[19])
+        return pgid, start_ticks
+    except (OSError, IndexError, ValueError):
+        return None, None
+
+
+def _describe_descendant(root: Path, pid: int, btime: int, ticks: int, now: float) -> tuple[dict[str, Any] | None, bool]:
+    """Liefert (descendant_record | None, is_harness_infra). Bei Infra wird der Teilbaum abgeschnitten."""
     entry = root / str(pid)
     status = _read_status(entry)
     if status.get("State", "").startswith("Z"):
-        return None  # Zombie: beendet, nur noch Eintrag in der Prozesstabelle
+        return None, False  # Zombie: beendet, nur noch Eintrag in der Prozesstabelle
     try:
         argv = [a.decode(errors="replace") for a in (entry / "cmdline").read_bytes().split(b"\0") if a]
     except OSError:
         argv = []
     name = status.get("Name", "")
     if _is_harness_infra(name, argv):
-        return None
+        return None, True
     cpu_s = age_s = 0.0
+    pgid: int | None = None
+    start_ticks: int | None = None
     try:
         raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
         fields = raw[raw.rfind(")") + 2:].split()
+        pgid = int(fields[2])
         cpu_s = (int(fields[11]) + int(fields[12])) / ticks
-        age_s = max(0.0, now - (btime + int(fields[19]) / ticks))
+        start_ticks = int(fields[19])
+        age_s = max(0.0, now - (btime + start_ticks / ticks))
     except (OSError, IndexError, ValueError):
         pass
-    return {"pid": pid, "age_s": round(age_s, 1), "cpu_s": round(cpu_s, 2), "cmd": (" ".join(argv) or name)[:120]}
+    try:
+        cwd: str | None = os.readlink(entry / "cwd")
+    except OSError:
+        cwd = None
+    io_write_bytes = _read_proc_io_write_bytes(entry)
+    return {
+        "pid": pid,
+        "age_s": round(age_s, 1),
+        "cpu_s": round(cpu_s, 2),
+        "cmd": (" ".join(argv) or name)[:120],
+        "cwd": cwd,
+        "pgid": pgid,
+        "start_ticks": start_ticks,
+        "io_write_bytes": io_write_bytes,
+        "name": name,
+        "argv": argv[:4],
+    }, False
 
 
 def find_active_descendants(root: Path, agent_pid: int, clk_tck: int | None = None) -> list[dict[str, Any]]:
-    """Bedingung 4b: transitiver Nachfahrenbaum ab agent_pid ohne feste Harness-Infrastruktur. Nie killen."""
+    """Bedingung 4b: transitiver Nachfahrenbaum ab agent_pid ohne feste Harness-Infrastruktur (Teilbaum abgeschnitten)."""
     ppid_map: dict[int, set[int]] = {}
     for entry in root.iterdir():
         if not entry.name.isdigit():
@@ -2145,11 +2231,269 @@ def find_active_descendants(root: Path, agent_pid: int, clk_tck: int | None = No
             if kid in seen:
                 continue
             seen.add(kid)
+            rec, is_infra = _describe_descendant(root, kid, btime, ticks, now)
+            if is_infra:
+                continue  # Feste Harness-Infrastruktur (MCP, Language-Server): Teilbaum nicht weiter durchsuchen.
             queue.append(kid)
-            rec = _describe_descendant(root, kid, btime, ticks, now)
             if rec is not None:
                 found.append(rec)
     return found
+
+
+def _send_process_signal(target: int, sig: int) -> bool:
+    """Testbare Signal-Kapselung für den geordneten Drain-Shutdown (nie ohne PID-Reuse-/PGID-Prüfung aufrufen)."""
+    try:
+        os.kill(target, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False
+
+
+def _is_protected_descendant(rec: dict[str, Any]) -> bool:
+    """Schützt wartende Sub-Agenten und System-/Git-Locks (über name, argv[:3] und cmd)."""
+    tokens: set[str] = set()
+    name = str(rec.get("name") or "").strip()
+    if name:
+        tokens.add(os.path.basename(name))
+    argv = rec.get("argv")
+    if isinstance(argv, list):
+        for item in argv[:3]:
+            base = os.path.basename(str(item).strip())
+            if base:
+                tokens.add(base)
+    cmd = str(rec.get("cmd") or "").strip()
+    if cmd:
+        for part in cmd.split()[:3]:
+            base = os.path.basename(part.strip())
+            if base:
+                tokens.add(base)
+    return any(
+        tok in DRAIN_PROTECTED_PROCESS_NAMES or tok.startswith("apt-")
+        for tok in tokens
+    )
+
+
+def _check_descendants_quiescent(
+    root: Path,
+    agent_pid: int,
+    initial: list[dict[str, Any]],
+    *,
+    sample_s: float | None = None,
+    min_age_s: float = DRAIN_MIN_CHILD_AGE_S,
+) -> tuple[bool, str]:
+    """Strukturelle Quiescence-Prüfung (2-s-Fenster: write_bytes-Delta == 0, CPU-Delta < 0.1 s, age >= 120 s)."""
+    eff_sample_s = DRAIN_QUIESCENCE_SAMPLE_S if sample_s is None else sample_s
+    if not initial:
+        return False, "no_descendants"
+    for rec in initial:
+        if _is_protected_descendant(rec):
+            return False, f"protected_process:{rec.get('name') or rec.get('cmd', '')[:40]}"
+        if float(rec.get("age_s") or 0.0) < min_age_s:
+            return False, "descendant_too_young"
+    if eff_sample_s > 0:
+        time.sleep(eff_sample_s)
+    after = find_active_descendants(root, agent_pid)
+    if not after:
+        return True, "exited_during_sample"
+    initial_by_key = {
+        (int(r["pid"]), r.get("start_ticks")): r
+        for r in initial
+    }
+    for rec in after:
+        if _is_protected_descendant(rec):
+            return False, f"protected_process:{rec.get('name') or rec.get('cmd', '')[:40]}"
+        if float(rec.get("age_s") or 0.0) < min_age_s:
+            return False, "descendant_too_young"
+        prev = initial_by_key.get((int(rec["pid"]), rec.get("start_ticks")))
+        if prev is None:
+            return False, "new_descendant_spawned"
+        cpu_delta = max(0.0, float(rec.get("cpu_s") or 0.0) - float(prev.get("cpu_s") or 0.0))
+        if cpu_delta >= DRAIN_QUIESCENCE_MAX_CPU_DELTA_S:
+            return False, "descendant_cpu_active"
+        prev_io = prev.get("io_write_bytes")
+        curr_io = rec.get("io_write_bytes")
+        if prev_io is not None and curr_io is not None and int(curr_io) > int(prev_io):
+            return False, "descendant_io_active"
+    return True, "quiescent"
+
+
+def _signal_descendants_top_down(
+    root: Path,
+    descendants: list[dict[str, Any]],
+    agy_pgid: int | None,
+    sig: int,
+) -> None:
+    """Pre-Order-Signalisierung (Eltern vor Kindern) mit fail-closed (pid, start_ticks)-Identitätsprüfung und PGID-Grenze."""
+    signaled_pgids: set[int] = set()
+    for rec in descendants:
+        pid = int(rec["pid"])
+        expected_ticks = rec.get("start_ticks")
+        live_pgid, live_ticks = _read_proc_identity(root, pid)
+        if expected_ticks is None or live_ticks is None or live_ticks != expected_ticks:
+            continue  # Fail-closed PID-Reuse-Schutz: ohne identische start_ticks kein Signal.
+        if (
+            isinstance(live_pgid, int)
+            and live_pgid > 1
+            and isinstance(agy_pgid, int)
+            and agy_pgid > 1
+            and live_pgid != agy_pgid
+            and live_pgid not in signaled_pgids
+        ):
+            signaled_pgids.add(live_pgid)
+            _send_process_signal(-live_pgid, sig)
+        _send_process_signal(pid, sig)
+
+
+def _terminate_descendants_safely(
+    root: Path,
+    agent_pid: int,
+    *,
+    verified_descendants: list[dict[str, Any]] | None = None,
+    term_wait_s: float = DRAIN_SIGTERM_WAIT_S,
+    poll_s: float = 0.25,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Beendet den geprüften Kindbaum vor /exit geordnet (SIGTERM -> Poll -> Re-Scan SIGKILL -> Verify leer)."""
+    agy_pgid, _ = _read_proc_identity(root, agent_pid)
+    initial = list(verified_descendants) if verified_descendants is not None else find_active_descendants(root, agent_pid)
+    if not initial:
+        return True, []
+    # Nur geprüfte, nicht-geschützte Prozesse mit valider start_ticks-Identität signalisieren.
+    safe_initial = [
+        r for r in initial
+        if not _is_protected_descendant(r) and r.get("start_ticks") is not None
+    ]
+    if len(safe_initial) != len(initial):
+        return False, []
+    snapshot = [
+        {
+            "pid": int(r["pid"]),
+            "cmd": str(r.get("cmd") or ""),
+            "cwd": r.get("cwd"),
+            "age_s": float(r.get("age_s") or 0.0),
+        }
+        for r in safe_initial
+    ]
+    _signal_descendants_top_down(root, safe_initial, agy_pgid, signal.SIGTERM)
+    deadline = time.time() + max(0.0, term_wait_s)
+    remaining = find_active_descendants(root, agent_pid)
+    while remaining and time.time() < deadline:
+        time.sleep(min(poll_s, max(0.01, deadline - time.time())))
+        remaining = find_active_descendants(root, agent_pid)
+    if remaining:
+        # Auch beim SIGKILL-Re-Scan nie geschützte Prozesse oder unbekannte Identitäten signalisieren.
+        if any(_is_protected_descendant(r) or r.get("start_ticks") is None for r in remaining):
+            return False, snapshot
+        _signal_descendants_top_down(root, remaining, agy_pgid, signal.SIGKILL)
+        if poll_s > 0:
+            time.sleep(min(0.5, poll_s))
+        remaining = find_active_descendants(root, agent_pid)
+    return len(remaining) == 0, snapshot
+
+
+def _empty_blocked_stale_state() -> dict[str, Any]:
+    return {
+        "schema": BLOCKED_STALE_SCHEMA,
+        "blocked": {},
+        "drain_announcements": {},
+        "pending_handover": {},
+    }
+
+
+def _load_blocked_stale_state() -> dict[str, Any]:
+    """Fail-soft Leser für blocked-stale.json (auch für cmd_status / llm-quota)."""
+    path = state_dir() / BLOCKED_STALE_FILE
+    if not path.exists():
+        return _empty_blocked_stale_state()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return _empty_blocked_stale_state()
+    if not isinstance(raw, dict):
+        return _empty_blocked_stale_state()
+    out = _empty_blocked_stale_state()
+    for key in ("blocked", "drain_announcements", "pending_handover"):
+        val = raw.get(key)
+        if isinstance(val, dict):
+            out[key] = val
+    return out
+
+
+def _save_blocked_stale_state(data: dict[str, Any], *, fail_soft: bool = False) -> bool:
+    payload = {
+        "schema": BLOCKED_STALE_SCHEMA,
+        "blocked": data.get("blocked") if isinstance(data.get("blocked"), dict) else {},
+        "drain_announcements": data.get("drain_announcements") if isinstance(data.get("drain_announcements"), dict) else {},
+        "pending_handover": data.get("pending_handover") if isinstance(data.get("pending_handover"), dict) else {},
+    }
+    try:
+        atomic_write(
+            state_dir() / BLOCKED_STALE_FILE,
+            (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+            owner_only=True,
+        )
+        return True
+    except OSError:
+        if fail_soft:
+            return False
+        raise
+
+
+def _format_descendant_summary(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return "(unbekannter Prozess)"
+    parts = []
+    for item in items[:4]:
+        cmd = str(item.get("cmd") or "?").strip()
+        cwd = item.get("cwd")
+        pid = item.get("pid")
+        desc = f"`{cmd}` (PID {pid}"
+        if cwd:
+            desc += f", Ordner `{cwd}`"
+        desc += ")"
+        parts.append(desc)
+    if len(items) > 4:
+        parts.append(f"+{len(items) - 4} weitere")
+    return "; ".join(parts)
+
+
+def _is_old_account_dead(
+    detected_reason: str,
+    stale: dict[str, Any],
+    reg_block: dict[str, Any],
+    quotas_snap: dict[str, Any] | None,
+    adapter: AgyAdapter,
+) -> bool:
+    """Prüft, ob das alte Konto einer stale Pane sicher tot/erschöpft ist (überspringt 3-Min.-Gnadenfrist)."""
+    if detected_reason in {"quota_reached", "auth_401"}:
+        return True
+    prev_slot = reg_block.get("previous_account")
+    if not prev_slot or prev_slot == reg_block.get("active_account"):
+        return False
+    prev_epoch = reg_block.get("previous_switch_epoch")
+    start_epoch = stale.get("start_epoch")
+    if prev_epoch is not None and start_epoch is not None and float(start_epoch) < float(prev_epoch):
+        return False  # Älter als der vorletzte Wechsel: Alt-Slot nicht eindeutig bestimmbar -> sicherheitshalber vorwarnen.
+    if not isinstance(quotas_snap, dict):
+        return False
+    prov = (quotas_snap.get("providers") or {}).get(adapter.name)
+    if not isinstance(prov, dict):
+        return False
+    accounts = prov.get("accounts") or []
+    slot_entry = next((a for a in accounts if isinstance(a, dict) and a.get("id") == prev_slot), None)
+    if slot_entry is None:
+        return False
+    if slot_entry.get("auth_state") != AUTH_OK:
+        return True
+    if prev_slot in _active_reactive_quarantined_slots(accounts, adapter.primary_lane):
+        return True
+    w_pct, h_pct = _active_lane_pcts(accounts, prev_slot, adapter.primary_lane)
+    if (w_pct is not None and w_pct <= DRAIN_ZERO_THRESHOLD_PCT) or (
+        h_pct is not None and h_pct <= DRAIN_ZERO_THRESHOLD_PCT
+    ):
+        return True
+    return False
 
 
 def statusline_active(screen: str) -> bool:
@@ -2890,7 +3234,8 @@ def execute_bounce(adapter: AgyAdapter, plan: dict[str, Any], herdr: Any, *, pro
                    resume_prompt: bool = True,
                    ready_timeout_s: float = WAKEUP_READY_TIMEOUT_S,
                    work_timeout_s: float = WAKEUP_WORK_TIMEOUT_S,
-                   quiet_recheck_s: float = 0.0) -> dict[str, Any]:
+                   quiet_recheck_s: float = 0.0,
+                   wakeup_text: str | None = None) -> dict[str, Any]:
     if plan["recommended_action"] != "in_place_resume":
         return {**plan, "status": "refused", "recommended_action": "herdr-mutter-kind",
                 "wakeup_sent": False, "wakeup_status": "not_attempted"}
@@ -2926,11 +3271,15 @@ def execute_bounce(adapter: AgyAdapter, plan: dict[str, Any], herdr: Any, *, pro
                    "source": plan["source"], "unread_count": briefkasten_unread(pane_id)})
     if result["status"] == "ok":
         if resume_prompt:
-            wakeup_msg = (
+            timer_msg = (
                 WAKEUP_TIMER_TEXT
                 if plan.get("timer_only_bounce") and plan["reason"] == "switch_epoch"
                 else None
             )
+            if wakeup_text and timer_msg:
+                wakeup_msg: str | None = f"{wakeup_text} {timer_msg}"
+            else:
+                wakeup_msg = wakeup_text or timer_msg
             result.update(_wakeup(herdr, pane_id, ready_timeout_s, work_timeout_s, poll_s,
                                   replay_msg_ids=plan["replay_msg_ids"], cwd=plan.get("cwd"),
                                   wakeup_text=wakeup_msg))
@@ -3054,6 +3403,54 @@ def _wakeup_clean_env() -> dict[str, str]:
     for key in ("HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID"):
         env.pop(key, None)
     return env
+
+
+def _send_herdr_message(
+    target: str,
+    text: str,
+    *,
+    betreff: str,
+    cwd: str | None = None,
+    no_ring: bool = True,
+    timeout_s: float = 15.0,
+) -> tuple[bool, str]:
+    """Dünner, non-blocking herdr_chat.py send --durable-Helper ohne READY_PANE_STATUSES-/working_seen-Poller."""
+    safe_cwd = _wakeup_safe_cwd(cwd)
+    chat_bin = os.environ.get("HERDR_CHAT_BIN") or HERDR_CHAT_DEFAULT
+    argv = ([sys.executable] if chat_bin.endswith(".py") else []) + [
+        chat_bin,
+        "send",
+        "--durable",
+        "--art",
+        "nachricht",
+        "--betreff",
+        betreff,
+        "--ignore-limit-guard",
+        "--sender-label",
+        WAKEUP_SENDER_LABEL,
+        "--worktree",
+        safe_cwd,
+    ]
+    if no_ring:
+        argv.append("--no-ring")
+    argv.extend([target, text])
+    try:
+        sent = subprocess.run(
+            argv,
+            cwd=safe_cwd,
+            env=_wakeup_clean_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"send_failed: {exc}"
+    if sent.returncode != 0:
+        err_line = next((ln.strip() for ln in (sent.stderr or "").splitlines() if ln.strip()), "")
+        detail = f" ({err_line[:120]})" if err_line else ""
+        return False, f"send_failed: exit {sent.returncode}{detail}"
+    return True, "sent"
 
 
 def _wakeup(herdr: Any, pane_id: str, ready_timeout_s: float, work_timeout_s: float, poll_s: float,
@@ -3744,6 +4141,488 @@ def _sync_quotas_after_switch(
     )
 
 
+def _flush_pending_handovers_if_any() -> int:
+    """Stellt offen gebliebene Drain-Handovers (status == 'handover_pending') zu und räumt abgelaufene Einträge auf.
+
+    Instanziiert weder HerdrCli noch time.monotonic(), solange pending_handover leer ist.
+    """
+    state = _load_blocked_stale_state()
+    pending = state.get("pending_handover") or {}
+    if not pending:
+        return 0
+    now = time.time()
+    has_work = any(
+        isinstance(info, dict)
+        and (
+            info.get("status") == "handover_pending"
+            or (info.get("status") == "killing" and (now - float(info.get("created_at") or now)) >= 300.0)
+            or (info.get("status") == "bounce_failed" and (now - float(info.get("created_at") or now)) >= DAY_S)
+        )
+        for info in pending.values()
+    )
+    if not has_work:
+        return 0
+    root = ensure_state()
+    try:
+        lock_fd = os.open(
+            root / AUTO_SWITCH_BOUNCE_LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
+        )
+        os.fchmod(lock_fd, 0o600)
+    except OSError:
+        return 0
+    sent_count = 0
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0
+        state = _load_blocked_stale_state()
+        pending = state.get("pending_handover") or {}
+        dirty = False
+        now = time.time()
+        for pid_key, info in list(pending.items()):
+            if not isinstance(info, dict):
+                pending.pop(pid_key, None)
+                dirty = True
+                continue
+            st = info.get("status")
+            age_s = now - float(info.get("created_at") or now)
+            if st == "bounce_failed":
+                if age_s >= DAY_S:
+                    pending.pop(pid_key, None)
+                    dirty = True
+                continue
+            if st == "killing":
+                if age_s >= 300.0:
+                    info["status"] = "bounce_failed"
+                    _escalate_drain_failure_to_nr1(
+                        pid_key, None, info.get("stopped_processes") or [], "aborted_during_kill", info.get("cwd")
+                    )
+                    dirty = True
+                continue
+            if st != "handover_pending":
+                continue
+            attempts = int(info.get("attempts") or 0)
+            if attempts >= 5 or age_s >= 3600.0:
+                pending.pop(pid_key, None)
+                dirty = True
+                continue
+            target_slot = info.get("target_slot") or "das aktive Konto"
+            stopped = info.get("stopped_processes") or []
+            text = (
+                f"Kontowechsel auf {target_slot} abgeschlossen. "
+                f"Folgende Hintergrundprozesse wurden dafür sauber beendet: {_format_descendant_summary(stopped)}. "
+                "Bitte starte sie neu, falls sie noch gebraucht werden."
+            )
+            ok, _detail = _send_herdr_message(
+                pid_key,
+                text,
+                betreff=DRAIN_HANDOVER_BETREFF,
+                cwd=info.get("cwd"),
+                no_ring=True,
+                timeout_s=5.0,
+            )
+            if ok:
+                pending.pop(pid_key, None)
+                dirty = True
+                sent_count += 1
+            else:
+                info["attempts"] = attempts + 1
+                dirty = True
+        if dirty:
+            _save_blocked_stale_state(state, fail_soft=True)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(lock_fd)
+    return sent_count
+
+
+def _record_and_maybe_escalate_blocked_pane(
+    blocked_state: dict[str, Any],
+    *,
+    pane_id: str,
+    agy_pid: int,
+    switch_epoch: float | None,
+    tab_label: str | None,
+    role_profile: str | None,
+    detected_reason: str,
+    blockers: list[str],
+    active_descendants: list[dict[str, Any]],
+    cwd: str | None,
+    extra_detail: str | None = None,
+) -> bool:
+    """Erfasst eine blockierte Stale-Pane in blocked_state und eskaliert dedupliziert an nr1."""
+    now = time.time()
+    blocked_map = blocked_state.setdefault("blocked", {})
+    existing = blocked_map.get(pane_id) if isinstance(blocked_map.get(pane_id), dict) else {}
+    same_instance = (
+        existing.get("agy_pid") == agy_pid
+        and existing.get("switch_epoch") == switch_epoch
+    )
+    first_seen = float(existing.get("first_seen_epoch") or now) if same_instance else now
+    severity = "urgent" if detected_reason in {"quota_reached", "auth_401"} else "stale"
+    esc_key = f"{pane_id}:{agy_pid}:{switch_epoch}:{severity}"
+    prev_esc_key = existing.get("escalation_key") if same_instance else None
+    escalated_at = existing.get("escalated_at") if (same_instance and prev_esc_key == esc_key) else None
+
+    entry: dict[str, Any] = {
+        "pane_id": pane_id,
+        "agy_pid": agy_pid,
+        "switch_epoch": switch_epoch,
+        "tab_label": tab_label,
+        "role_profile": role_profile,
+        "reason": detected_reason,
+        "blockers": list(blockers),
+        "active_descendants": [
+            {
+                "pid": d.get("pid"),
+                "cmd": d.get("cmd"),
+                "cwd": d.get("cwd"),
+                "age_s": d.get("age_s"),
+            }
+            for d in (active_descendants or [])
+        ],
+        "first_seen_epoch": first_seen,
+        "escalation_key": esc_key,
+        "escalated_at": escalated_at,
+    }
+    if extra_detail:
+        entry["detail"] = extra_detail
+
+    should_escalate = escalated_at is None and (
+        severity == "urgent" or (now - first_seen) >= DRAIN_ESCALATE_AFTER_S
+    )
+    if should_escalate:
+        lbl = tab_label or pane_id
+        blocker_str = ", ".join(str(b) for b in blockers) or detected_reason
+        desc_str = _format_descendant_summary(active_descendants) if active_descendants else "keine"
+        detail_suffix = f" ({extra_detail})" if extra_detail else ""
+        msg = (
+            f"Alt-Pane {lbl} ({pane_id}, PID {agy_pid}) ist beim AGY-Kontowechsel blockiert "
+            f"[{severity}/{detected_reason}]: {blocker_str}{detail_suffix}. "
+            f"Kindprozesse: {desc_str}."
+        )
+        ok, _detail = _send_herdr_message(
+            "nr1",
+            msg,
+            betreff=DRAIN_ESCALATION_BETREFF,
+            cwd=cwd,
+            no_ring=True,
+        )
+        if ok:
+            entry["escalated_at"] = now
+    blocked_map[pane_id] = entry
+    return True
+
+
+def _escalate_drain_failure_to_nr1(
+    pane_id: str,
+    tab_label: str | None,
+    stopped_processes: list[dict[str, Any]],
+    reason: str,
+    cwd: str | None,
+) -> bool:
+    lbl = tab_label or pane_id
+    msg = (
+        f"Drain-Bounce für {lbl} ({pane_id}) nach Beenden der Hintergrundprozesse fehlgeschlagen ({reason}). "
+        f"Beendete Prozesse: {_format_descendant_summary(stopped_processes)}. Bitte prüfen."
+    )
+    ok, _detail = _send_herdr_message(
+        "nr1",
+        msg,
+        betreff=DRAIN_ESCALATION_BETREFF,
+        cwd=cwd,
+        no_ring=True,
+    )
+    return ok
+
+
+def _wait_statusline_settle_after_kill(
+    herdr_cli: Any,
+    pane_id: str,
+    *,
+    settle_s: float = DRAIN_STATUSLINE_SETTLE_S,
+    poll_s: float = 0.25,
+) -> tuple[bool, str]:
+    """Wartet kurz (max. 3 s) bis 1 task(s) nach Kind-Kill verschwindet; bricht bei working/active_turn ab."""
+    deadline = time.time() + max(0.0, settle_s)
+    while True:
+        try:
+            st = _pane_status(herdr_cli, pane_id)
+            cur_screen = herdr_cli.screen_text(pane_id)
+        except CliError as exc:
+            return False, f"settle_probe_failed:{exc}"
+        if st == "working" or statusline_active_turn(cur_screen):
+            return False, "pane_became_active_after_kill"
+        if not statusline_active(cur_screen):
+            return True, "settled"
+        if time.time() >= deadline:
+            return False, "statusline_still_active"
+        time.sleep(min(poll_s, max(0.01, deadline - time.time())))
+
+
+def _attempt_drain_bounce(
+    adapter: AgyAdapter,
+    *,
+    herdr_cli: Any,
+    proc: Path,
+    pane_id: str,
+    stale: dict[str, Any],
+    plan: dict[str, Any],
+    screen: str,
+    detected_reason: str,
+    current_switch_epoch: float | None,
+    quiet_recheck: float,
+    role_maps: tuple[dict[str, str], dict[str, str], tuple[str, ...]] | None,
+    blocked_state: dict[str, Any],
+    remaining_s_fn: Any,
+    reg_block: dict[str, Any],
+    quotas_snap: dict[str, Any] | None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Deterministischer 4-Schritte-Drain-Bounce für ruhige, unfokussierte Panes mit Kindprozessen.
+
+    Rückgabe:
+      ("bounced", result_entry)
+      ("skipped", skip_entry)
+      ("budget_stop", None)
+      ("not_eligible", reason_str)
+    """
+    agy_pid = int(stale["pid"])
+    descendants = plan.get("active_descendants") or []
+    if not descendants:
+        return "not_eligible", "no_descendants"
+    quiescent, q_reason = _check_descendants_quiescent(proc, agy_pid, descendants)
+    if not quiescent:
+        return "not_eligible", q_reason
+
+    active_slot = str(reg_block.get("active_account") or "das aktive Konto")
+    now = time.time()
+    announcements = blocked_state.setdefault("drain_announcements", {})
+    prev_ann = announcements.get(pane_id) if isinstance(announcements.get(pane_id), dict) else None
+    same_ann = (
+        prev_ann is not None
+        and prev_ann.get("agy_pid") == agy_pid
+        and prev_ann.get("switch_epoch") == current_switch_epoch
+    )
+    # Bereits zugesagte 3-Minuten-Gnadenfrist immer einhalten (außer der Screen zeigt jetzt hart quota_reached/auth_401).
+    if same_ann and detected_reason not in {"quota_reached", "auth_401"}:
+        elapsed = now - float(prev_ann.get("announced_at") or now)
+        if elapsed < DRAIN_GRACE_SECONDS:
+            return "skipped", {
+                "pane_id": pane_id,
+                "pid": agy_pid,
+                "status": "skipped",
+                "recommended_action": plan["recommended_action"],
+                "blockers": plan["blockers"],
+                "detected_reason": detected_reason,
+                "detail": "drain_grace_waiting",
+            }
+    else:
+        old_dead = _is_old_account_dead(detected_reason, stale, reg_block, quotas_snap, adapter)
+        if not old_dead and not same_ann:
+            warn_text = (
+                f"Automatischer Kontowechsel auf {active_slot} in {int(DRAIN_GRACE_SECONDS // 60)} Minuten. "
+                f"Folgende Hintergrundprozesse werden dafür sauber beendet (SIGTERM): "
+                f"{_format_descendant_summary(descendants)}. "
+                "Falls noch etwas gesichert werden muss, bitte jetzt sichern — nach dem Wechsel melde ich mich zum Neustart."
+            )
+            ok, detail = _send_herdr_message(
+                pane_id,
+                warn_text,
+                betreff=DRAIN_WARN_BETREFF,
+                cwd=plan.get("cwd"),
+                no_ring=True,
+            )
+            if ok:
+                announcements[pane_id] = {
+                    "agy_pid": agy_pid,
+                    "switch_epoch": current_switch_epoch,
+                    "announced_at": now,
+                    "descendants": [
+                        {"pid": d.get("pid"), "cmd": d.get("cmd"), "cwd": d.get("cwd"), "age_s": d.get("age_s")}
+                        for d in descendants
+                    ],
+                }
+                _save_blocked_stale_state(blocked_state, fail_soft=True)
+            return "skipped", {
+                "pane_id": pane_id,
+                "pid": agy_pid,
+                "status": "skipped",
+                "recommended_action": plan["recommended_action"],
+                "blockers": plan["blockers"],
+                "detected_reason": detected_reason,
+                "detail": "drain_grace_announced" if ok else f"drain_warn_failed:{detail}",
+            }
+
+    min_execute_budget_s = (
+        (15.0 if quiet_recheck > 0 else 1.0)
+        if detected_reason in {"quota_reached", "auth_401"}
+        else (quiet_recheck + 15.0 if quiet_recheck > 0 else 1.0)
+    )
+    if remaining_s_fn() < min_execute_budget_s + 10.0:
+        return "budget_stop", None
+
+    snapshot_items = [
+        {
+            "pid": int(d["pid"]),
+            "cmd": str(d.get("cmd") or ""),
+            "cwd": d.get("cwd"),
+            "age_s": float(d.get("age_s") or 0.0),
+        }
+        for d in descendants
+    ]
+    pending_map = blocked_state.setdefault("pending_handover", {})
+    pending_map[pane_id] = {
+        "status": "killing",
+        "conversation_id": plan.get("conversation_id"),
+        "old_pid": agy_pid,
+        "new_pid": None,
+        "switch_epoch": current_switch_epoch,
+        "target_slot": active_slot,
+        "cwd": plan.get("cwd"),
+        "stopped_processes": snapshot_items,
+        "created_at": now,
+    }
+    _save_blocked_stale_state(blocked_state)
+
+    cleared, stopped_snapshot = _terminate_descendants_safely(proc, agy_pid, verified_descendants=descendants)
+    if stopped_snapshot:
+        snapshot_items = stopped_snapshot
+        pending_map[pane_id]["stopped_processes"] = snapshot_items
+    if not cleared:
+        pending_map[pane_id]["status"] = "bounce_failed"
+        _save_blocked_stale_state(blocked_state, fail_soft=True)
+        _escalate_drain_failure_to_nr1(
+            pane_id, plan.get("tab_label"), snapshot_items, "descendants_survived_sigkill", plan.get("cwd")
+        )
+        return "skipped", {
+            "pane_id": pane_id,
+            "pid": agy_pid,
+            "status": "skipped",
+            "recommended_action": plan["recommended_action"],
+            "blockers": plan["blockers"],
+            "detected_reason": detected_reason,
+            "detail": "drain_kill_incomplete",
+        }
+
+    settled, settle_reason = _wait_statusline_settle_after_kill(herdr_cli, pane_id)
+    if not settled:
+        pending_map[pane_id]["status"] = "bounce_failed"
+        _save_blocked_stale_state(blocked_state, fail_soft=True)
+        _escalate_drain_failure_to_nr1(
+            pane_id, plan.get("tab_label"), snapshot_items, settle_reason, plan.get("cwd")
+        )
+        return "skipped", {
+            "pane_id": pane_id,
+            "pid": agy_pid,
+            "status": "skipped",
+            "recommended_action": plan["recommended_action"],
+            "blockers": plan["blockers"],
+            "detected_reason": detected_reason,
+            "detail": f"drain_post_kill_{settle_reason}",
+        }
+
+    plan_source = "auto_switch" if detected_reason in {"quota_reached", "auth_401"} else None
+    try:
+        new_plan = plan_bounce(
+            adapter,
+            pane_id,
+            herdr_cli,
+            reason=detected_reason,
+            allow_focused=False,
+            source=plan_source,
+            allow_default_model=True,
+            allow_large_db=True,
+            role_maps=role_maps,
+        )
+    except Exception as exc:
+        pending_map[pane_id]["status"] = "bounce_failed"
+        _save_blocked_stale_state(blocked_state, fail_soft=True)
+        _escalate_drain_failure_to_nr1(
+            pane_id, plan.get("tab_label"), snapshot_items, f"replan_failed:{exc}", plan.get("cwd")
+        )
+        return "skipped", {
+            "pane_id": pane_id,
+            "pid": agy_pid,
+            "status": "error",
+            "error": str(exc),
+        }
+
+    if new_plan.get("live_blockers") or new_plan["recommended_action"] != "in_place_resume":
+        fail_blockers = new_plan.get("live_blockers") or new_plan.get("blockers") or []
+        pending_map[pane_id]["status"] = "bounce_failed"
+        _save_blocked_stale_state(blocked_state, fail_soft=True)
+        _escalate_drain_failure_to_nr1(
+            pane_id,
+            plan.get("tab_label"),
+            snapshot_items,
+            "replan_blocked:" + ",".join(str(b) for b in fail_blockers),
+            plan.get("cwd"),
+        )
+        return "skipped", {
+            "pane_id": pane_id,
+            "pid": agy_pid,
+            "status": "skipped",
+            "recommended_action": new_plan["recommended_action"],
+            "blockers": fail_blockers,
+            "detected_reason": detected_reason,
+            "detail": "drain_replan_blocked",
+        }
+
+    handover_text = (
+        f"Kontowechsel auf {active_slot} abgeschlossen. "
+        f"Folgende Hintergrundprozesse wurden dafür sauber beendet: {_format_descendant_summary(snapshot_items)}. "
+        "Bitte starte sie neu, falls sie noch gebraucht werden."
+    )
+    try:
+        res = execute_bounce(
+            adapter,
+            new_plan,
+            herdr_cli,
+            resume_prompt=True,
+            quiet_recheck_s=quiet_recheck,
+            wakeup_text=handover_text,
+        )
+    except Exception as exc:
+        pending_map[pane_id]["status"] = "bounce_failed"
+        _save_blocked_stale_state(blocked_state, fail_soft=True)
+        _escalate_drain_failure_to_nr1(
+            pane_id, plan.get("tab_label"), snapshot_items, f"execute_bounce_failed:{exc}", plan.get("cwd")
+        )
+        return "skipped", {"pane_id": pane_id, "pid": agy_pid, "status": "error", "error": str(exc)}
+
+    if res.get("status") == "ok":
+        _focused_idle_settled(pane_id, current_switch_epoch, "", is_clean_idle=False, dry_run=False)
+        announcements.pop(pane_id, None)
+        (blocked_state.get("blocked") or {}).pop(pane_id, None)
+        if res.get("wakeup_sent"):
+            pending_map.pop(pane_id, None)
+        else:
+            pending_map[pane_id]["status"] = "handover_pending"
+            pending_map[pane_id]["new_pid"] = res.get("new_pid")
+        _save_blocked_stale_state(blocked_state, fail_soft=True)
+    else:
+        pending_map[pane_id]["status"] = "bounce_failed"
+        _save_blocked_stale_state(blocked_state, fail_soft=True)
+        _escalate_drain_failure_to_nr1(
+            pane_id,
+            plan.get("tab_label"),
+            snapshot_items,
+            f"bounce_status:{res.get('status')}:{res.get('stage')}",
+            plan.get("cwd"),
+        )
+    return "bounced", {
+        "pane_id": pane_id,
+        "pid": agy_pid,
+        "status": res.get("status"),
+        "new_pid": res.get("new_pid"),
+        "stage": res.get("stage"),
+        "wakeup_status": res.get("wakeup_status"),
+        "large_db_warning": bool(new_plan.get("large_db_warning")),
+        "drained_processes": len(snapshot_items),
+    }
+
+
 def _run_autoswitch_phase3_bounces(
     adapter: AgyAdapter,
     *,
@@ -3762,6 +4641,8 @@ def _run_autoswitch_phase3_bounces(
             "skipped_reason": "no_bounce",
             "stopped_reason": None,
         }
+    if not dry_run and max_bounces > 0:
+        _flush_pending_handovers_if_any()
     if current_switch_epoch is None:
         return [], {
             "enabled": True,
@@ -3870,6 +4751,22 @@ def _run_autoswitch_phase3_bounces(
         candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
         proc = proc_root()
+        track_blocked = not dry_run and max_bounces > 0
+        blocked_state = _load_blocked_stale_state() if track_blocked else _empty_blocked_stale_state()
+        blocked_dirty = False
+        reg_block_p3: dict[str, Any] = {}
+        quotas_snap_p3: dict[str, Any] | None = None
+        if track_blocked:
+            try:
+                reg_block_p3 = copy.deepcopy(provider_block(load_registry(), adapter))
+            except Exception:
+                reg_block_p3 = {}
+            quotas_snap_p3 = _read_quotas_snapshot_safe()
+        stale_pane_pids = {
+            (str(s["pane_id"]), int(s["pid"]))
+            for s in sorted_panes
+            if s.get("pane_id") and s.get("pid") is not None
+        }
         for _prio, _rprio, _start, _pid, stale, screen, detected_reason in (candidates if stopped_reason is None else ()):
             if not dry_run and max_bounces > 0 and executed >= max_bounces:
                 stopped_reason = "max_bounces_reached"
@@ -3962,24 +4859,97 @@ def _run_autoswitch_phase3_bounces(
                 continue
             if plan.get("live_blockers"):
                 # Red S3-2: Live-Blocker als skipped ausweisen, statt execute_bounce fail-closed werfen zu lassen.
+                if track_blocked:
+                    blocked_dirty = _record_and_maybe_escalate_blocked_pane(
+                        blocked_state,
+                        pane_id=pane_id,
+                        agy_pid=int(stale["pid"]),
+                        switch_epoch=current_switch_epoch,
+                        tab_label=plan.get("tab_label"),
+                        role_profile=plan.get("role_profile"),
+                        detected_reason=detected_reason,
+                        blockers=list(plan["live_blockers"]) + list(plan.get("blockers") or []),
+                        active_descendants=plan.get("active_descendants") or [],
+                        cwd=plan.get("cwd"),
+                    ) or blocked_dirty
                 bounces.append({
                     "pane_id": pane_id,
                     "pid": stale.get("pid"),
                     "status": "skipped",
                     "reason": "live_blockers",
+                    "detected_reason": detected_reason,
                     "blockers": plan["live_blockers"],
+                    "plan_blockers": plan["blockers"],
+                    "active_descendants": plan.get("active_descendants") or [],
                 })
                 continue
             if plan["recommended_action"] != "in_place_resume":
+                blockers_set = set(plan["blockers"])
+                drain_eligible_blockers = (
+                    track_blocked
+                    and not focused_settling
+                    and "active_or_hung_descendant" in blockers_set
+                    and blockers_set.issubset({"active_or_hung_descendant", "active_statusline"})
+                    and not statusline_active_turn(screen)
+                )
+                extra_detail: str | None = None
+                if drain_eligible_blockers:
+                    outcome, payload = _attempt_drain_bounce(
+                        adapter,
+                        herdr_cli=herdr_cli,
+                        proc=proc,
+                        pane_id=pane_id,
+                        stale=stale,
+                        plan=plan,
+                        screen=screen,
+                        detected_reason=detected_reason,
+                        current_switch_epoch=current_switch_epoch,
+                        quiet_recheck=quiet_recheck,
+                        role_maps=role_maps,
+                        blocked_state=blocked_state,
+                        remaining_s_fn=_remaining_s,
+                        reg_block=reg_block_p3,
+                        quotas_snap=quotas_snap_p3,
+                    )
+                    if outcome == "budget_stop":
+                        stopped_reason = "wallclock_budget_reached"
+                        break
+                    if outcome == "bounced" and isinstance(payload, dict):
+                        executed += 1
+                        bounces.append(payload)
+                        continue
+                    if outcome == "skipped" and isinstance(payload, dict):
+                        bounces.append(payload)
+                        continue
+                    if outcome == "not_eligible" and isinstance(payload, str):
+                        extra_detail = payload
+                if track_blocked and not focused_settling:
+                    blocked_dirty = _record_and_maybe_escalate_blocked_pane(
+                        blocked_state,
+                        pane_id=pane_id,
+                        agy_pid=int(stale["pid"]),
+                        switch_epoch=current_switch_epoch,
+                        tab_label=plan.get("tab_label"),
+                        role_profile=plan.get("role_profile"),
+                        detected_reason=detected_reason,
+                        blockers=list(plan["blockers"]),
+                        active_descendants=plan.get("active_descendants") or [],
+                        cwd=plan.get("cwd"),
+                        extra_detail=extra_detail,
+                    ) or blocked_dirty
                 skip_entry: dict[str, Any] = {
                     "pane_id": pane_id,
                     "pid": stale.get("pid"),
                     "status": "skipped",
                     "recommended_action": plan["recommended_action"],
+                    "detected_reason": detected_reason,
                     "blockers": plan["blockers"],
+                    "active_descendants": plan.get("active_descendants") or [],
                 }
                 if focused_settling:
                     skip_entry["detail"] = "focused_idle_settling"
+                elif extra_detail:
+                    skip_entry["detail"] = extra_detail
                 bounces.append(skip_entry)
                 continue
             # Ein Bounce braucht die Ruhephase plus Start-/Resume-Frist; ohne dieses Restbudget läuft er nicht an.
@@ -4013,6 +4983,11 @@ def _run_autoswitch_phase3_bounces(
                 continue
             if res.get("status") == "ok":
                 _focused_idle_settled(pane_id, current_switch_epoch, "", is_clean_idle=False, dry_run=False)
+                if track_blocked:
+                    if (blocked_state.get("blocked") or {}).pop(pane_id, None) is not None:
+                        blocked_dirty = True
+                    if (blocked_state.get("drain_announcements") or {}).pop(pane_id, None) is not None:
+                        blocked_dirty = True
             executed += 1
             bounces.append({
                 "pane_id": pane_id,
@@ -4023,6 +4998,20 @@ def _run_autoswitch_phase3_bounces(
                 "wakeup_status": res.get("wakeup_status"),
                 "large_db_warning": bool(plan.get("large_db_warning")),
             })
+        if track_blocked:
+            for section in ("blocked", "drain_announcements"):
+                sec_map = blocked_state.get(section) or {}
+                for pid_key, info in list(sec_map.items()):
+                    if not isinstance(info, dict):
+                        sec_map.pop(pid_key, None)
+                        blocked_dirty = True
+                        continue
+                    pair = (pid_key, info.get("agy_pid"))
+                    if pair not in stale_pane_pids:
+                        sec_map.pop(pid_key, None)
+                        blocked_dirty = True
+            if blocked_dirty:
+                _save_blocked_stale_state(blocked_state, fail_soft=True)
     finally:
         if bounce_lock_fd >= 0:
             with contextlib.suppress(OSError):
@@ -4042,9 +5031,12 @@ def _run_autoswitch_phase3_bounces(
 
 def _summarize_skipped_bounces(bounces: list[dict[str, Any]]) -> str:
     counts: dict[str, int] = {}
+    urgent_skips = 0
     for entry in bounces:
         if entry.get("status") != "skipped":
             continue
+        if entry.get("detected_reason") in {"quota_reached", "auth_401"}:
+            urgent_skips += 1
         blockers = entry.get("blockers")
         if isinstance(blockers, list) and blockers:
             label = str(blockers[0])
@@ -4058,6 +5050,8 @@ def _summarize_skipped_bounces(bounces: list[dict[str, Any]]) -> str:
     if not counts:
         return ""
     parts = [f"{cnt}x {reason}" for reason, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    if urgent_skips > 0:
+        parts.append(f"davon {urgent_skips}x dringend")
     return " (übersprungen: " + ", ".join(parts) + ")"
 
 
@@ -4282,7 +5276,6 @@ def cmd_auto_switch(
     if (
         not reactive_exhausted
         and not no_bounce
-        and heal_res not in {"clobber_recovered", "would_recover_clobber"}
         and phase1_block.get("switch_epoch") is not None
         and (herdr is not None or proc_root() == Path(DEFAULT_PROC_ROOT))
     ):
@@ -4391,6 +5384,8 @@ def cmd_auto_switch(
                 if (
                     not eff_reactive
                     and fresh_quota_panes
+                    and heal_res not in {"clobber_recovered", "would_recover_clobber"}
+                    and snapshot.get("heal") not in {"clobber_recovered", "would_recover_clobber"}
                     and phase2_heal not in {"clobber_recovered", "would_recover_clobber"}
                 ):
                     live_w, live_h = _active_lane_pcts(
