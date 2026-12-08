@@ -141,30 +141,58 @@ def test_quiescence_rejects_protected_young_cpu_and_io_active_and_accepts_idle_s
 
 def test_terminate_descendants_pgid_guard_and_pid_reuse_protection(fake_env, monkeypatch):
     _write_fake_proc(fake_env.proc, 1000, ppid=1, name="agy", argv=["agy"], pgid=1000, start_ticks=100)
-    # Child with pgid=0 (must NEVER call os.kill(-0, ...))
+    # 1. Child with pgid=0 (must NEVER call os.kill(-0, ...))
     _write_fake_proc(fake_env.proc, 2010, ppid=1000, name="uvicorn", argv=["uvicorn"], pgid=0, start_ticks=200)
-    # Child with foreign pgid=2020 (MAY call os.kill(-2020, ...))
+    # 2. Child with foreign pgid=2020 (MAY call os.kill(-2020, ...))
     _write_fake_proc(fake_env.proc, 2020, ppid=1000, name="node", argv=["node", "srv.js"], pgid=2020, start_ticks=210)
+    # 3. Child with pgid == agy_pgid (1000): must NEVER call os.kill(-1000, ...), only single-PID signal
+    _write_fake_proc(fake_env.proc, 2040, ppid=1000, name="uvicorn", argv=["uvicorn", "same_pgid"], pgid=1000, start_ticks=240)
+    # 4. Child with pgid == 1: must NEVER call os.kill(-1, ...), only single-PID signal
+    _write_fake_proc(fake_env.proc, 2050, ppid=1000, name="uvicorn", argv=["uvicorn", "init_pgid"], pgid=1, start_ticks=250)
+    # 5. PID-reuse case: snapshot recorded PID 2030 with start_ticks=230, but /proc/2030 is now a foreign process (ppid=1, start_ticks=999, pgid=2030)
+    _write_fake_proc(fake_env.proc, 2030, ppid=1, name="foreign", argv=["foreign"], pgid=2030, start_ticks=999)
+
+    verified_snapshot = llm_account.find_active_descendants(fake_env.proc, 1000, clk_tck=100)
+    verified_snapshot.append({
+        "pid": 2030,
+        "age_s": 500.0,
+        "cpu_s": 0.0,
+        "cmd": "uvicorn stale_pid",
+        "cwd": "/tmp",
+        "pgid": 2030,
+        "start_ticks": 230,
+        "io_write_bytes": 0,
+        "name": "uvicorn",
+        "argv": ["uvicorn", "stale_pid"],
+    })
 
     sent: list[tuple[int, int]] = []
 
     def fake_send(target: int, sig: int) -> bool:
         sent.append((target, sig))
-        if target in {2010, 2020} and sig == signal.SIGTERM:
-            # Simulate clean exit of both processes
+        if target in {2010, 2020, 2040, 2050} and sig == signal.SIGTERM:
+            # Simulate clean exit of all real child processes
             (fake_env.proc / str(target) / "status").write_text("Name:\tx\nState:\tZ\nPPid:\t1000\n", encoding="utf-8")
         return True
 
     monkeypatch.setattr(llm_account, "_send_process_signal", fake_send)
-    cleared, snap = llm_account._terminate_descendants_safely(fake_env.proc, 1000, term_wait_s=0.2, poll_s=0.01)
+    cleared, snap = llm_account._terminate_descendants_safely(
+        fake_env.proc, 1000, verified_descendants=verified_snapshot, term_wait_s=0.2, poll_s=0.01
+    )
     assert cleared is True
-    assert {s["pid"] for s in snap} == {2010, 2020}
+    assert {s["pid"] for s in snap} == {2010, 2020, 2030, 2040, 2050}
+    # PGID guards: never signal 0, -1, or agy's own PGID (-1000)
     assert (0, signal.SIGTERM) not in sent
     assert (-1, signal.SIGTERM) not in sent
     assert (-1000, signal.SIGTERM) not in sent
+    # Foreign PGID (-2020) and individual real child PIDs ARE signaled
     assert (-2020, signal.SIGTERM) in sent
     assert (2010, signal.SIGTERM) in sent
     assert (2020, signal.SIGTERM) in sent
+    assert (2040, signal.SIGTERM) in sent
+    assert (2050, signal.SIGTERM) in sent
+    # PID-reuse guard: reused PID 2030 (and its PGID -2030) must NEVER receive any signal
+    assert all(target not in {2030, -2030} for target, _sig in sent)
 
 
 def test_flush_pending_handovers_only_flushes_handover_pending_not_bounce_failed(fake_env, monkeypatch):
