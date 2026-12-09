@@ -53,11 +53,14 @@ REACTIVE_QUARANTINE_TTL_S = 1800.0
 EMERGENCY_TRIGGER_REASONS = frozenset({
     "weekly_exhausted",
     "five_hour_exhausted",
+    "weekly_reserve_floor",
+    "five_hour_reserve_floor",
     "reactive_quota_reached",
     "auth_relogin_required",
     "auth_unavailable",
     "active_slot_missing",
 })
+DEFAULT_MODEL_CATALOG_FILE = "~/.codex/config/model-catalog.json"
 AUTO_SWITCH_BOUNCE_LOCK_FILE = "auto-switch-bounce.lock"
 BLOCKED_STALE_FILE = "blocked-stale.json"
 BLOCKED_STALE_SCHEMA = "llm-account-blocked-stale-v1"
@@ -4019,6 +4022,63 @@ def _cache_snapshot_matches_block(
     return True, age
 
 
+def model_catalog_file() -> Path:
+    return Path(os.environ.get("LLM_ACCOUNT_MODEL_CATALOG_FILE") or DEFAULT_MODEL_CATALOG_FILE).expanduser()
+
+
+def _load_dispatcher_lane_floors(
+    provider_name: str,
+    lanes: tuple[str, ...],
+    *,
+    catalog_path: Path | None = None,
+) -> dict[str, float]:
+    """Liest Dispatcher-Reserve-Floors je Lane aus `model-catalog.json` (fail-safe `{}` bei Fehler).
+
+    Sichert die Anti-Deadlock-Invariante `switch_threshold >= dispatcher_reserve_floor`, damit
+    `auto-switch` nie unterhalb des Dispatcher-Reserve-Floors auf `0 %` wartet.
+    """
+    path = catalog_path if catalog_path is not None else model_catalog_file()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    profiles = raw.get("profiles")
+    dispatcher = profiles.get("dispatcher") if isinstance(profiles, dict) else None
+    floors_raw = dispatcher.get("floors") if isinstance(dispatcher, dict) else None
+    if not isinstance(floors_raw, dict):
+        return {}
+    prov = (provider_name or "").strip().lower()
+    if not prov:
+        return {}
+    lane_set = set(lanes)
+    result: dict[str, float] = {}
+    for key, cfg in floors_raw.items():
+        if not isinstance(cfg, dict):
+            continue
+        k = str(key or "").strip().lower()
+        if k != prov and not k.startswith(f"{prov}_"):
+            continue
+        raw_min = cfg.get("min_percent")
+        if not isinstance(raw_min, (int, float)) or isinstance(raw_min, bool) or not math.isfinite(raw_min):
+            continue
+        pct = max(0.0, min(100.0, float(raw_min)))
+        scope = str(cfg.get("scope") or "").strip().lower()
+        if scope in lane_set:
+            result[scope] = max(result.get(scope, 0.0), pct)
+        elif scope == "all_models" and k == prov:
+            for ln in lanes:
+                result[ln] = max(result.get(ln, 0.0), pct)
+    return result
+
+
+def _is_emergency_trigger_reason(trigger_reason: str | None) -> bool:
+    if not trigger_reason:
+        return False
+    return trigger_reason in EMERGENCY_TRIGGER_REASONS or trigger_reason.startswith("sub_lane_")
+
+
 def _evaluate_auto_switch_decision(
     accounts: list[dict[str, Any]],
     active_slot: str | None,
@@ -4026,25 +4086,42 @@ def _evaluate_auto_switch_decision(
     *,
     reactive_exhausted: bool = False,
     quarantined_slots: set[str] | None = None,
+    sibling_lanes: tuple[str, ...] = (),
+    dispatcher_floors: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     active_accounts = [a for a in accounts if isinstance(a, dict) and a.get("state") == ACTIVE]
     quarantined = quarantined_slots or set()
+    floors_map = dispatcher_floors or {}
+    primary_floor = float(floors_map.get(lane, 0.0) or 0.0)
+    if not math.isfinite(primary_floor) or primary_floor < 0.0:
+        primary_floor = 0.0
+    primary_switch_threshold = max(float(DRAIN_ZERO_THRESHOLD_PCT), primary_floor)
+    extra_lanes = tuple(l for l in sibling_lanes if l and l != lane)
+
+    def _lane_data(acc: dict[str, Any], lane_name: str) -> dict[str, Any]:
+        lanes = acc.get("lanes")
+        return lanes.get(lane_name) or {} if isinstance(lanes, dict) else {}
 
     def _lane(acc: dict[str, Any]) -> dict[str, Any]:
-        lanes = acc.get("lanes")
-        return lanes.get(lane) or {} if isinstance(lanes, dict) else {}
+        return _lane_data(acc, lane)
 
-    def _pct(acc: dict[str, Any], field: str) -> int | float | None:
-        val = _lane(acc).get(field)
+    def _lane_pct(acc: dict[str, Any], lane_name: str, field: str) -> int | float | None:
+        val = _lane_data(acc, lane_name).get(field)
         if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
             return val
         return None
+
+    def _pct(acc: dict[str, Any], field: str) -> int | float | None:
+        return _lane_pct(acc, lane, field)
 
     def _weekly(acc: dict[str, Any]) -> int | float | None:
         return _pct(acc, "weekly_pct")
 
     def _five_hour(acc: dict[str, Any]) -> int | float | None:
         return _effective_five_hour_pct(_lane(acc))
+
+    def _lane_five_hour(acc: dict[str, Any], lane_name: str) -> int | float | None:
+        return _effective_five_hour_pct(_lane_data(acc, lane_name))
 
     def _reset(acc: dict[str, Any]) -> float | None:
         return iso_to_epoch(_lane(acc).get("weekly_reset"))
@@ -4059,17 +4136,43 @@ def _evaluate_auto_switch_decision(
     def _drained(acc: dict[str, Any]) -> bool:
         if not _ok(acc):
             return True
-        return _weekly(acc) <= DRAIN_ZERO_THRESHOLD_PCT or _five_hour(acc) <= DRAIN_ZERO_THRESHOLD_PCT  # type: ignore[operator]
+        return _weekly(acc) <= primary_switch_threshold or _five_hour(acc) <= primary_switch_threshold  # type: ignore[operator]
 
     def _reserve_healthy(acc: dict[str, Any]) -> bool:
         if not _ok(acc):
             return False
-        return _weekly(acc) >= FLOOR_PCT and _five_hour(acc) >= FEFO_FIVE_HOUR_MIN_PCT  # type: ignore[operator]
+        healthy_weekly_min = max(float(FLOOR_PCT), primary_switch_threshold)
+        return _weekly(acc) >= healthy_weekly_min and _five_hour(acc) >= FEFO_FIVE_HOUR_MIN_PCT  # type: ignore[operator]
+
+    def _sub_lane_exhausted(acc: dict[str, Any], sub_lane: str) -> bool:
+        if acc.get("auth_state") != AUTH_OK:
+            return False
+        sw = _lane_pct(acc, sub_lane, "weekly_pct")
+        sh = _lane_five_hour(acc, sub_lane)
+        return (sw is not None and sw <= DRAIN_ZERO_THRESHOLD_PCT) or (
+            sh is not None and sh <= DRAIN_ZERO_THRESHOLD_PCT
+        )
+
+    def _sub_lane_healthy(acc: dict[str, Any], sub_lane: str) -> bool:
+        if acc.get("auth_state") != AUTH_OK:
+            return False
+        sw = _lane_pct(acc, sub_lane, "weekly_pct")
+        if sw is None:
+            return False
+        sub_floor = float(floors_map.get(sub_lane, 0.0) or 0.0)
+        if not math.isfinite(sub_floor) or sub_floor < 0.0:
+            sub_floor = 0.0
+        min_weekly = max(float(FLOOR_PCT), sub_floor)
+        sh = _lane_five_hour(acc, sub_lane)
+        return sw >= min_weekly and (sh is None or sh >= FEFO_FIVE_HOUR_MIN_PCT)
+
+    def _any_sub_lane_exhausted(acc: dict[str, Any]) -> bool:
+        return any(_sub_lane_exhausted(acc, sl) for sl in extra_lanes)
 
     def _fefo_return_ready(acc: dict[str, Any]) -> bool:
         if not _ok(acc):
             return False
-        return _weekly(acc) > DRAIN_ZERO_THRESHOLD_PCT and _five_hour(acc) >= FEFO_RETURN_FIVE_HOUR_MIN_PCT  # type: ignore[operator]
+        return _weekly(acc) > primary_switch_threshold and _five_hour(acc) >= FEFO_RETURN_FIVE_HOUR_MIN_PCT  # type: ignore[operator]
 
     active_entry = next((a for a in active_accounts if a.get("id") == active_slot), None)
     active_w = _weekly(active_entry) if active_entry is not None else None
@@ -4104,6 +4207,10 @@ def _evaluate_auto_switch_decision(
             trigger = "weekly_exhausted"
         elif (active_h or 0) <= DRAIN_ZERO_THRESHOLD_PCT:
             trigger = "five_hour_exhausted"
+        elif (active_w or 0) <= primary_switch_threshold:
+            trigger = "weekly_reserve_floor"
+        elif (active_h or 0) <= primary_switch_threshold:
+            trigger = "five_hour_reserve_floor"
         else:
             trigger = "reactive_quota_reached"
 
@@ -4129,13 +4236,13 @@ def _evaluate_auto_switch_decision(
         tier2 = [
             (idx, a)
             for idx, a in preferred_others
-            if (_weekly(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT and (_five_hour(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT
+            if (_weekly(a) or 0) > primary_switch_threshold and (_five_hour(a) or 0) > primary_switch_threshold
         ]
         if not tier2 and allow_quarantined_fallback and non_q_others:
             tier2 = [
                 (idx, a)
                 for idx, a in others
-                if (_weekly(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT and (_five_hour(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT
+                if (_weekly(a) or 0) > primary_switch_threshold and (_five_hour(a) or 0) > primary_switch_threshold
             ]
         if not tier2:
             return _result("all_slots_exhausted", trigger_reason=trigger)
@@ -4143,8 +4250,8 @@ def _evaluate_auto_switch_decision(
         active_must_leave = (
             active_entry is None
             or not _ok(active_entry)
-            or (active_w or 0) <= DRAIN_ZERO_THRESHOLD_PCT
-            or (active_h or 0) <= DRAIN_ZERO_THRESHOLD_PCT
+            or (active_w or 0) <= primary_switch_threshold
+            or (active_h or 0) <= primary_switch_threshold
             or reactive_exhausted
         )
         if active_must_leave:
@@ -4173,7 +4280,34 @@ def _evaluate_auto_switch_decision(
         # über ihr 18-Punkte-Band (Rückkehr erst ab 20 %, Drain-Schwelle bei 2 %).
         return _result("no_better_slot", trigger_reason=trigger)
 
+    # Pfad A2: Sub-Lane-Erschöpfung (z. B. claude_gpt_weekly == 0 %) bei gesundem Reservekonto ->
+    # vermeidet Schwellwert-Deadlock (active gemini > 2 %, aber claude_gpt tot und blockiert Tor-5/Sparring).
+    for sub_lane in extra_lanes:
+        if not _sub_lane_exhausted(active_entry, sub_lane):
+            continue
+        sub_candidates = [
+            (idx, a)
+            for idx, a in enumerate(active_accounts)
+            if a.get("id") != active_slot
+            and a.get("id") not in quarantined
+            and _reserve_healthy(a)
+            and _sub_lane_healthy(a, sub_lane)
+        ]
+        if sub_candidates:
+            _, best = min(
+                sub_candidates,
+                key=lambda item: (
+                    _reset(item[1]) if _reset(item[1]) is not None else float("inf"),
+                    -(_five_hour(item[1]) or 0),
+                    item[0],
+                ),
+            )
+            return _result("switch", target=best, trigger_reason=f"sub_lane_{sub_lane}_exhausted")
+
     # Pfad B: Aktives Konto ist nicht leer -> smarter FEFO-Rückwechsel auf früher verfallendes Konto.
+    # Anti-Ping-Pong: Wenn alle Sub-Lanes des aktiven Kontos gesund sind, nicht auf einen Slot mit
+    # erschöpfter Sub-Lane (z. B. claude_gpt=0 %) zurückwechseln.
+    active_sub_lanes_healthy = not _any_sub_lane_exhausted(active_entry)
     active_reset = _reset(active_entry)
     fefo_candidates = [
         (idx, a)
@@ -4181,6 +4315,7 @@ def _evaluate_auto_switch_decision(
         if a.get("id") != active_slot
         and a.get("id") not in quarantined
         and _fefo_return_ready(a)
+        and (not active_sub_lanes_healthy or not _any_sub_lane_exhausted(a))
         and _reset(a) is not None
         and (active_reset is None or _reset(a) < active_reset)  # type: ignore[operator]
     ]
@@ -5420,6 +5555,9 @@ def cmd_auto_switch(
             herdr=herdr,
         )
 
+    sibling_lanes = tuple(l for l in adapter.lanes if l != adapter.primary_lane)
+    dispatcher_floors = _load_dispatcher_lane_floors(adapter.name, adapter.lanes)
+
     needs_live_probe = force_probe or reactive_exhausted or bool(fresh_quota_panes) or not cache_ok
     if not needs_live_probe and cached_snap is not None:
         cached_accounts = cached_snap["providers"][adapter.name]["accounts"]
@@ -5430,12 +5568,20 @@ def cmd_auto_switch(
             adapter.primary_lane,
             reactive_exhausted=False,
             quarantined_slots=prelim_quarantined,
+            sibling_lanes=sibling_lanes,
+            dispatcher_floors=dispatcher_floors,
         )
         if prelim["action"] != "stay_healthy":
             needs_live_probe = True
         elif cache_age > LOW_QUOTA_MAX_CACHE_AGE_S and (
             (prelim.get("active_five_hour_pct") is not None and prelim["active_five_hour_pct"] <= LOW_QUOTA_LIVE_PROBE_PCT)
             or (prelim.get("active_weekly_pct") is not None and prelim["active_weekly_pct"] <= LOW_WEEKLY_LIVE_PROBE_PCT)
+            or any(
+                (sw is not None and sw <= LOW_WEEKLY_LIVE_PROBE_PCT)
+                or (sh is not None and sh <= LOW_QUOTA_LIVE_PROBE_PCT)
+                for sl in sibling_lanes
+                for sw, sh in (_active_lane_pcts(cached_accounts, phase1_block.get("active_account"), sl),)
+            )
         ):
             needs_live_probe = True
         elif not no_bounce and cache_age > AUTO_SWITCH_STALE_CACHE_MAX_AGE_S:
@@ -5541,6 +5687,8 @@ def cmd_auto_switch(
                     adapter.primary_lane,
                     reactive_exhausted=eff_reactive,
                     quarantined_slots=quarantined_slots,
+                    sibling_lanes=sibling_lanes,
+                    dispatcher_floors=dispatcher_floors,
                 )
                 trigger_reason = eval_res["trigger_reason"]
                 if eval_res["action"] != "switch":
@@ -5552,7 +5700,7 @@ def cmd_auto_switch(
                     elapsed = (time.time() - last_switch) if last_switch > 0 else float("inf")
                     eff_cooldown = (
                         min(cooldown, EMERGENCY_COOLDOWN_S)
-                        if (trigger_reason in EMERGENCY_TRIGGER_REASONS and target_slot not in quarantined_slots)
+                        if (_is_emergency_trigger_reason(trigger_reason) and target_slot not in quarantined_slots)
                         else cooldown
                     )
                     if eff_cooldown > 0 and last_switch > 0 and elapsed < eff_cooldown:
