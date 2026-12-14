@@ -395,6 +395,63 @@ print('{{"accounts":[]}}')
         except FileNotFoundError:
             return b'X'
 
+    def test_isolated_installation_without_fetchers_keeps_serving_status(self):
+        with tempfile.TemporaryDirectory() as folder:
+            helper_dir = Path(folder) / 'installed'
+            helper_dir.mkdir()
+            home = Path(folder) / 'home'
+            home.mkdir()
+            shutil.copyfile(DIRECTORY / 'status_channel.py', helper_dir / 'status_channel.py')
+            setup = f"""
+os.environ['HOME'] = {str(home)!r}
+os.environ.pop('HERDR_NIGHT_WATCH_TOOLS', None)
+from unittest.mock import patch
+quota_worker = patch.object(channel.QuotaRefresher, '_loop').start()
+"""
+            child = self.start(
+                "    return {'pid': os.getpid(), 'worker_started': quota_worker.called}",
+                setup, helper_dir=helper_dir,
+            )
+            self.request(child)
+            first = self.response(child)
+            for request_id, show_qwen in ((2, False), (3, True)):
+                child.stdin.write((json.dumps({
+                    'version': 1, 'id': request_id, 'op': 'quotas', 'show_qwen': show_qwen,
+                }) + '\n').encode())
+                child.stdin.flush()
+                self.assertEqual(self.response(child), {
+                    'version': 1, 'id': request_id,
+                    'error': 'ValueError: Unsupported status protocol request',
+                })
+            self.request(child, 4)
+            last = self.response(child)
+            self.assertEqual(last['id'], 4)
+            self.assertEqual(last['sequence'], first['sequence'] + 1)
+            self.assertEqual(last['status'], {'pid': first['status']['pid'], 'worker_started': False})
+
+    def test_partial_override_with_failing_fetcher_keeps_serving_quotas(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / 'fetch_qwen_quota.py').write_text('raise SystemExit(1)\n')
+            child = self.start(
+                "    return {}",
+                f"os.environ['HERDR_NIGHT_WATCH_TOOLS'] = {folder!r}",
+            )
+            request_id = 0
+            for show_qwen in (False, True):
+                deadline = time.monotonic() + 4
+                while True:
+                    request_id += 1
+                    child.stdin.write((json.dumps({
+                        'version': 1, 'id': request_id, 'op': 'quotas', 'show_qwen': show_qwen,
+                    }) + '\n').encode())
+                    child.stdin.flush()
+                    quotas = self.response(child)['quotas']
+                    if not quotas['pending'] and ('qwen' in quotas['providers']) == show_qwen:
+                        break
+                    self.assertLess(time.monotonic(), deadline, 'quota generation did not finish')
+                    time.sleep(0.01)
+                self.assertIsNone(quotas['providers']['qwen' if show_qwen else 'agy'])
+
     def test_installed_fetcher_next_to_helper(self):
         with tempfile.TemporaryDirectory() as folder:
             helper_dir = Path(folder) / 'installed'

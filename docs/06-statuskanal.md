@@ -4,6 +4,8 @@ Der Windows-Tray und das Live-Fenster fragen den Anzeigestatus über jeweils ein
 
 Die Implementierung liegt in `src/status_channel.rs`, `src/backend.rs` und `watcher/status_channel.py`. EXE, Watcherskript und das daneben liegende neue Python-Modul müssen gemeinsam aktualisiert werden. Der Kanalmodus heißt `--status-channel`; er erhält die native Windows-Startzeit vom aufrufenden Windows-Prozess. Er ist kein manuell zu startender Nachtlauf.
 
+Findet der Helfer bei der ersten Quotenanfrage kein Fetcher-Skript, meldet er `quotas` für diese Verbindung als nicht unterstützt. Die EXE verwendet dann ihre eingebetteten Quotenabfragen. Statusanfragen laufen auf derselben Verbindung weiter. Bei vorhandenen Fetchern bleiben Quotenabfragen im Helfer, auch bei Teilinstallationen und vorübergehenden Anbieterfehlern.
+
 Die Anzeige ermittelt die Windows-Startzeit ohne PowerShell-Prozess über `NtQuerySystemInformation`. Der FILETIME-Wert wird in das bestehende siebenstellige .NET-Zeitformat umgewandelt. Die vorhandene Statuspflege einschließlich Neustarterkennung und kurzlebiger Abschlusssperre bleibt erhalten. Einmalige CLI- und Energieaktionen verwenden weiterhin ihre bisherigen Prüfungen.
 
 Das versionierte JSON-Zeilenprotokoll prüft Anfragekennung, Sequenz und Erzeugungszeit. stdout enthält ausschließlich Protokollnachrichten; Diagnoseausgaben gehen an stderr und werden mit festem Lesepuffer abgeführt. Antworten und Eingaben sind auf 256 KiB begrenzt. Eine Statusanfrage erhält im Helfer 25 Sekunden; der Client wartet höchstens 26 Sekunden und räumt anschließend innerhalb von 3,2 Sekunden auf. Statusbezogenes Lock-Warten ist auf zwei Sekunden und ein Herdr-Aufruf auf fünf Sekunden beziehungsweise das verbleibende Anfragebudget begrenzt.

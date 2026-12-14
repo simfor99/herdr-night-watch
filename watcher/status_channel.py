@@ -126,6 +126,10 @@ def _quota_fetcher_specs(tools_dir: Path, show_qwen: bool) -> list[tuple[str, li
     return specs
 
 
+def _quota_fetcher_path(arguments: list[str]) -> Path:
+    return Path(arguments[1] if arguments[0] == sys.executable and len(arguments) > 1 else arguments[0])
+
+
 def _group_has_live_members(group_id: int) -> bool:
     for entry in os.listdir("/proc"):
         if not entry.isdecimal():
@@ -193,8 +197,7 @@ def _run_quota_fetcher(
 ) -> str | None:
     if stop_event.is_set():
         return None
-    target_path = Path(arguments[1] if arguments[0] == sys.executable and len(arguments) > 1 else arguments[0])
-    if not target_path.is_file():
+    if not _quota_fetcher_path(arguments).is_file():
         return None
     wrapper = "import os,signal,sys;signal.pthread_sigmask(signal.SIG_SETMASK,[]);os.execvp(sys.argv[1],sys.argv[1:])"
     try:
@@ -437,6 +440,7 @@ def serve(watcher) -> int:
     thread = threading.Thread(target=reader, daemon=True)
     thread.start()
     quota_refresher = QuotaRefresher()
+    quotas_supported = None
     sequence = 0
     try:
         while True:
@@ -460,6 +464,12 @@ def serve(watcher) -> int:
                                 "generated_unix_ms": int(time.time() * 1000),
                                 "status": payload}
                 else:
+                    if quotas_supported is None:
+                        # The client caches Unsupported for this session, even if Qwen is enabled later.
+                        specs = _quota_fetcher_specs(_quota_tools_dir(), show_qwen=True)
+                        quotas_supported = any(_quota_fetcher_path(argv).is_file() for _, argv, _ in specs)
+                    if not quotas_supported:
+                        raise ValueError("Unsupported status protocol request")
                     show_qwen = bool(request.get("show_qwen", False))
                     quotas = quota_refresher.snapshot(show_qwen=show_qwen)
                     sequence += 1
