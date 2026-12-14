@@ -3561,8 +3561,7 @@ fn legacy_quota_visible(quota: LegacyQuota, show_qwen: bool) -> bool {
 }
 
 /// Command line of one embedded quota query inside the configured distro,
-/// with the time budget it had before the status channel existed.
-#[cfg(any(windows, test))]
+/// with the same per-provider cap as QUOTA_FETCHER_TIMEOUTS in the watcher.
 fn legacy_quota_command(quota: LegacyQuota) -> (&'static [&'static str], std::time::Duration) {
     use std::time::Duration;
 
@@ -3573,7 +3572,7 @@ fn legacy_quota_command(quota: LegacyQuota) -> (&'static [&'static str], std::ti
                 "-c",
                 include_str!("../tools/fetch_codex_quota.py"),
             ],
-            Duration::from_secs(12),
+            Duration::from_secs(18),
         ),
         LegacyQuota::Claude => (
             &[
@@ -3582,15 +3581,15 @@ fn legacy_quota_command(quota: LegacyQuota) -> (&'static [&'static str], std::ti
                 include_str!("../tools/fetch_claude_quota.py"),
                 "--read",
             ],
-            Duration::from_secs(10),
+            Duration::from_secs(15),
         ),
         LegacyQuota::Agy => (
             &["python3", "-c", include_str!("../tools/fetch_agy_quota.py")],
-            Duration::from_secs(10),
+            Duration::from_secs(30),
         ),
         LegacyQuota::Glm => (
-            &["/home/simon/projects/herdr-night-watch/tools/fetch_glm.sh"],
-            Duration::from_secs(5),
+            &["bash", "-c", include_str!("../tools/fetch_glm.sh")],
+            Duration::from_secs(12),
         ),
         LegacyQuota::Qwen => (
             &[
@@ -3598,7 +3597,7 @@ fn legacy_quota_command(quota: LegacyQuota) -> (&'static [&'static str], std::ti
                 "-c",
                 include_str!("../tools/fetch_qwen_quota.py"),
             ],
-            Duration::from_secs(5),
+            Duration::from_secs(20),
         ),
     }
 }
@@ -3880,14 +3879,15 @@ pub fn fetch_live_snapshot(current: &QuotaSnapshot, show_qwen: bool) -> QuotaSna
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .unwrap_or("null"),
     );
-    if let Ok(output) =
-        std::process::Command::new("/home/simon/projects/herdr-night-watch/tools/fetch_glm.sh")
-            .output()
+    let (program, args) = legacy_quota_command(LegacyQuota::Glm)
+        .0
+        .split_first()
+        .expect("embedded GLM command");
+    if let Ok(output) = std::process::Command::new(program).args(args).output()
+        && output.status.success()
     {
-        if output.status.success() {
-            let json = String::from_utf8_lossy(&output.stdout);
-            update_snapshot_with_glm_json(&mut updated, &json);
-        }
+        let json = String::from_utf8_lossy(&output.stdout);
+        update_snapshot_with_glm_json(&mut updated, &json);
     }
     let codex_json = std::process::Command::new("python3")
         .arg("-c")
@@ -7518,20 +7518,85 @@ mod track56_pool_pacing_tests {
     #[test]
     fn every_embedded_query_uses_its_fixed_script() {
         for quota in LegacyQuota::ALL {
-            let (arguments, _) = legacy_quota_command(quota);
+            let (arguments, cap) = legacy_quota_command(quota);
             let script = match quota {
                 LegacyQuota::Codex => include_str!("../tools/fetch_codex_quota.py"),
                 LegacyQuota::Claude => include_str!("../tools/fetch_claude_quota.py"),
                 LegacyQuota::Agy => include_str!("../tools/fetch_agy_quota.py"),
-                LegacyQuota::Glm => "/home/simon/projects/herdr-night-watch/tools/fetch_glm.sh",
+                LegacyQuota::Glm => include_str!("../tools/fetch_glm.sh"),
                 LegacyQuota::Qwen => include_str!("../tools/fetch_qwen_quota.py"),
             };
-            assert!(arguments.contains(&script), "{quota:?}");
+            let expected_cap_secs = match quota {
+                LegacyQuota::Codex => 18,
+                LegacyQuota::Claude => 15,
+                LegacyQuota::Agy => 30,
+                LegacyQuota::Glm => 12,
+                LegacyQuota::Qwen => 20,
+            };
+            let interpreter = if quota == LegacyQuota::Glm {
+                "bash"
+            } else {
+                "python3"
+            };
+            assert_eq!(arguments[..3], [interpreter, "-c", script], "{quota:?}");
+            assert_eq!(
+                cap,
+                std::time::Duration::from_secs(expected_cap_secs),
+                "{quota:?}"
+            );
         }
         assert_eq!(
             legacy_quota_command(LegacyQuota::Claude).0.last(),
             Some(&"--read")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_glm_fetcher_uses_embedded_script() {
+        let payload = serde_json::json!({
+            "quota_generation": 1,
+            "providers": {"glm": null},
+            "missing_fetchers": ["glm"]
+        });
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let ChannelQuotaSample::Measured(unserved) =
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, false)
+        else {
+            panic!("expected missing embedded GLM query");
+        };
+        assert_eq!(unserved, [LegacyQuota::Glm]);
+
+        let started = Instant::now();
+        run_legacy_quota_samples(
+            &mut snapshot,
+            &unserved,
+            || false,
+            started + std::time::Duration::from_secs(30),
+            || started,
+            |quota, _| {
+                let (arguments, _) = legacy_quota_command(quota);
+                assert_eq!(arguments[0], "bash");
+                // Neither the script nor curl can read host credentials or
+                // find an external executable in this shell.
+                let output = std::process::Command::new("/bin/bash")
+                    .args(&arguments[1..])
+                    .current_dir("/")
+                    .env_clear()
+                    .env("HOME", "/dev/null")
+                    .env("PATH", "/dev/null")
+                    .env("ZAI_API_KEY", "fixture")
+                    .env(
+                        "BASH_FUNC_curl%%",
+                        r#"() { printf '%s' '{"data":{"limits":[{"type":"TIME_LIMIT","percentage":37}]}}'; }"#,
+                    )
+                    .output()
+                    .expect("run embedded GLM script");
+                assert!(output.status.success());
+                Some(String::from_utf8(output.stdout).expect("GLM JSON"))
+            },
+        );
+        assert_eq!(snapshot.get(ProviderId::Glm).unwrap().week_percent, Some(63));
     }
 
     #[test]
@@ -7588,7 +7653,7 @@ mod track56_pool_pacing_tests {
 
         assert_eq!(
             budgets(started + Duration::from_secs(60), &mut snapshot),
-            [Duration::from_secs(12), Duration::from_secs(5)]
+            [Duration::from_secs(18), Duration::from_secs(12)]
         );
         // Codex returns immediately, so GLM can use the unused share.
         assert_eq!(
@@ -7628,27 +7693,30 @@ mod track56_pool_pacing_tests {
             || clock.get(),
             |quota, query_deadline| {
                 calls.push((quota, query_deadline.duration_since(clock.get())));
-                clock.set(query_deadline);
-                match quota {
-                    LegacyQuota::Qwen => Some(
+                if quota == LegacyQuota::Qwen {
+                    assert_eq!(query_deadline, deadline);
+                    let response_at = clock.get() + Duration::from_secs(6);
+                    clock.set(response_at.min(query_deadline));
+                    return (response_at <= query_deadline).then(|| {
                         r#"{"month":{"remaining_percent":70,"reset_epoch":4102444800,"cycle_days":30}}"#
-                            .to_string(),
-                    ),
-                    _ => None,
+                            .to_string()
+                    });
                 }
+                clock.set(query_deadline);
+                None
             },
         );
 
         assert_eq!(
             calls,
             [
-                (LegacyQuota::Codex, Duration::from_secs(8)),
-                (LegacyQuota::Claude, Duration::from_secs(8)),
-                (LegacyQuota::Agy, Duration::from_secs(8)),
-                (LegacyQuota::Qwen, Duration::from_secs(5)),
+                (LegacyQuota::Codex, Duration::from_millis(7250)),
+                (LegacyQuota::Claude, Duration::from_millis(7250)),
+                (LegacyQuota::Agy, Duration::from_millis(7250)),
+                (LegacyQuota::Qwen, Duration::from_millis(7250)),
             ]
         );
-        assert_eq!(clock.get(), deadline);
+        assert_eq!(clock.get(), deadline - Duration::from_millis(1250));
         assert_eq!(
             snapshot.get(ProviderId::Qwen).unwrap().week_percent,
             Some(70)
