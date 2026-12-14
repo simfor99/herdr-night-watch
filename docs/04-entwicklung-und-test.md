@@ -51,6 +51,20 @@ Diese Regeln sind Testspezifikation, nicht bloß Beschreibung:
 - Endet die Tray-App, muss das von ihr gestartete Live-Fenster mitgehen. Das Fenster darf nicht als Waisenprozess weiterlaufen.
 - Ein Doppelklick auf die EXE startet den Tray und öffnet das Live-Fenster. Eine zweite EXE-Instanz startet keinen zweiten Tray, sondern holt das vorhandene Live-Fenster.
 
+## Systemtelemetrie und KI-Limits
+
+Die Fußzeile zeigt CPU und GPU sowie den belegten Arbeitsspeicher mit **R** und den belegten Grafikspeicher mit **V**. Die CPU-Leistung stammt aus dem Windows Energy Meter (`\Energy Meter(RAPL_Package0_PKG)\Power`). Der Zähler liefert Milliwatt, die Anzeige rundet auf ganze Watt. GPU-Watt stammen separat aus `nvidia-smi`. Fehlende Messwerte erscheinen je nach Platz als `—` oder entfallen.
+
+| Messwert | Farbgrenzen |
+| --- | --- |
+| Auslastung | Grün unter 40 %, Pastellgelb ab 40 %, Pastellrot ab 75 % |
+| Temperatur | Grün unter 80 °C, Pastellgelb ab 80 °C, Pastellrot ab 90 °C |
+| CPU- und GPU-Leistung | Grün unter 50 W, Blau ab 50 W, Pastellgelb ab 100 W, Pastellrot ab 200 W |
+
+Auf x86_64 liest die optionale CPU-Temperatur ausschließlich ein vorhandenes Sitzungsspeicherabbild (`Local\Herdr.NightWatch.Cpu.v1`) mit `FILE_MAP_READ`. Messwerte verfallen nach 30 Sekunden. Der alte CPU-Helfer bleibt gesperrt. Fehlt ein frischer Wert, kann HWiNFO die Temperatur separat anzeigen. Die App fragt HWiNFO nicht direkt ab. Auf anderen Architekturen bleibt die bestehende optionale Abfrage über LibreHardwareMonitor erhalten.
+
+Die KI-Limits laufen über `quotas` im persistenten WSL-Statuskanal. Der Hintergrundsampler aktualisiert die Werte im Abstand von 45 Sekunden und pausiert nach 120 Sekunden ohne Abfrage. Statusanfragen laufen unabhängig von den Kontingentabfragen weiter. Nur wenn der Statushelfer die Operation ausdrücklich als unbekannt meldet, nutzt die App die bisherigen separaten Kontingentabfragen.
+
 ## Build und Auslieferung
 
 Der Rust-Quellcode lebt im Repository. Die EXE wird in einen frei wählbaren Windows-Installationsordner kopiert.
@@ -96,7 +110,7 @@ Ein echter Windows-Shutdown wird nicht als automatischer Test ausgeführt. Die T
 | Änderung | Pflichtprüfung | Erfolgszeichen |
 |---|---|---|
 | Tray-Text, Menü oder Symbol | App starten, Menü und Tooltip ansehen | Kein zusätzliches Fenster, passende Menü-Sperren |
-| Live-Status | Mehrere Herdr-Agenten laufen lassen, Live-Status öffnen | Live-Zahl, großer Mond mit echter Mondphase und Hover-Hinweis sowie funktionierender Start- oder Stoppknopf sind sichtbar; grüne Stunden- und Minutenzeiger sowie ein heller blass-oranger Sekundenzeiger zeigen die lokale Zeit, bei aktivem grünen Nachtmodus werden Stunden- und Minutenzeiger warmgelb; kräftige Russo-One-Stundenziffern mit dunkler Kontur und Zwischenstriche liegen im erweiterten Mondhof; die Temperatur sitzt mittig im freien Mondhof oberhalb der Uhr und bleibt bei jeder Mondphase lesbar; Abschluss-Schalter und Sekundenfeld liegen rechts neben „Herdr jetzt“, speichern nur außerhalb eines aktiven Laufes; bei Warnfrist zeigt das Fenster einen roten Countdown; die schmale Fußzeile zeigt CPU, GPU, belegten VRAM, RAM und einen verfügbaren Grafikkarten-Wattwert oder `—`; Fenster ist beweglich und schließbar |
+| Live-Status | Mehrere Herdr-Agenten laufen lassen, Live-Status öffnen | Live-Zahl, großer Mond mit echter Mondphase und Hover-Hinweis sowie funktionierender Start- oder Stoppknopf sind sichtbar; grüne Stunden- und Minutenzeiger sowie ein heller blass-oranger Sekundenzeiger zeigen die lokale Zeit, bei aktivem grünen Nachtmodus werden Stunden- und Minutenzeiger warmgelb; kräftige Russo-One-Stundenziffern mit dunkler Kontur und Zwischenstriche liegen im erweiterten Mondhof; die Temperatur sitzt mittig im freien Mondhof oberhalb der Uhr und bleibt bei jeder Mondphase lesbar; Abschluss-Schalter und Sekundenfeld liegen rechts neben „Herdr jetzt“, speichern nur außerhalb eines aktiven Laufes; bei Warnfrist zeigt das Fenster einen roten Countdown; die schmale Fußzeile zeigt CPU, GPU, RAM mit R und VRAM mit V sowie verfügbare CPU- und GPU-Wattwerte getrennt; Fenster ist beweglich und schließbar |
 | Live-Status vom Tray | App nur als Tray starten, danach Einfach- und Doppelklick auf den Mond | Es erscheint das echte Live-Fenster mit Titel; das transparente Tray-Hilfsfenster bleibt unsichtbar und wird nicht eingeblendet |
 | Tray beenden | Live-Fenster öffnen, danach die Tray-App beenden | Das Live-Fenster schließt sich mit; kein `--live-status`-Prozess bleibt zurück |
 | Live-Status nach Neustart | Tray-App mit aktivierter Startoption nach Windows-Login starten; anschließend ein verstecktes Live-Fenster erneut öffnen | Ein vorhandenes Fenster wird restauriert und nicht durch eine zweite Mutex-Instanz ersetzt |

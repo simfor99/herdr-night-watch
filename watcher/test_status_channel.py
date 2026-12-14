@@ -101,6 +101,91 @@ raise SystemExit(channel.serve(watcher))
         except BrokenPipeError:pass
         self.assertTrue(self.response(child)['closed']);child.wait(timeout=3)
 
+    def test_quotas_op_is_non_blocking_and_delivers_provider_payloads(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tools_dir = Path(folder)
+            (tools_dir / 'fetch_agy_quota.py').write_text("print('{\"accounts\":[]}')\n", encoding='utf-8')
+            glm_sh = tools_dir / 'fetch_glm.sh'
+            glm_sh.write_text("#!/bin/sh\necho '{\"data\":{\"limits\":[]}}'\n", encoding='utf-8')
+            glm_sh.chmod(0o755)
+            (tools_dir / 'fetch_codex_quota.py').write_text("print('{\"week\":{\"remaining_percent\":50}}')\n", encoding='utf-8')
+            (tools_dir / 'fetch_claude_quota.py').write_text("import sys; print('{\"week\":{\"used_percentage\":10}}')\n", encoding='utf-8')
+            (tools_dir / 'fetch_qwen_quota.py').write_text("print('{\"month\":{\"remaining_percent\":80}}')\n", encoding='utf-8')
+
+            setup = f"os.environ['HERDR_NIGHT_WATCH_TOOLS'] = {str(tools_dir)!r}"
+            child = self.start("    return {'ok': True}", setup)
+            # First quotas request returns immediately without blocking status.
+            child.stdin.write((json.dumps({'version': 1, 'op': 'quotas', 'id': 1, 'show_qwen': False}) + '\n').encode())
+            child.stdin.flush()
+            first = self.response(child, timeout=2)
+            self.assertEqual(first['id'], 1)
+            self.assertIn('quotas', first)
+
+            # Interleaved status request answers immediately on the same persistent channel.
+            self.request(child, request_id=2)
+            status_reply = self.response(child, timeout=2)
+            self.assertEqual(status_reply['status'], {'ok': True})
+
+            # Poll until background fetch generation >= 1 completes.
+            deadline = time.monotonic() + 5.0
+            req_id = 3
+            quotas = first['quotas']
+            while quotas.get('pending') and time.monotonic() < deadline:
+                time.sleep(0.05)
+                child.stdin.write((json.dumps({'version': 1, 'op': 'quotas', 'id': req_id, 'show_qwen': False}) + '\n').encode())
+                child.stdin.flush()
+                quotas = self.response(child, timeout=2)['quotas']
+                req_id += 1
+            self.assertFalse(quotas['pending'])
+            self.assertGreaterEqual(quotas['quota_generation'], 1)
+            self.assertIn('accounts', quotas['providers']['agy'])
+            self.assertIn('limits', quotas['providers']['glm'])
+            self.assertIn('remaining_percent', quotas['providers']['codex'])
+            self.assertIn('used_percentage', quotas['providers']['claude'])
+            self.assertNotIn('qwen', quotas['providers'])
+
+            # Enabling show_qwen wakes the refresher and populates qwen on the next generation.
+            prev_gen = quotas['quota_generation']
+            deadline = time.monotonic() + 5.0
+            while quotas.get('quota_generation', 0) <= prev_gen and time.monotonic() < deadline:
+                child.stdin.write((json.dumps({'version': 1, 'op': 'quotas', 'id': req_id, 'show_qwen': True}) + '\n').encode())
+                child.stdin.flush()
+                quotas = self.response(child, timeout=2)['quotas']
+                req_id += 1
+                time.sleep(0.05)
+            self.assertGreater(quotas['quota_generation'], prev_gen)
+            self.assertIn('remaining_percent', quotas['providers']['qwen'])
+
+            child.stdin.close()
+            self.assertTrue(self.response(child)['closed'])
+            child.wait(timeout=3)
+
+    def test_eof_cleans_in_flight_quota_fetcher(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tools_dir = Path(folder)
+            pidfile = tools_dir / 'quota_pid'
+            (tools_dir / 'fetch_agy_quota.py').write_text(
+                f"import os, time; open({str(pidfile)!r}, 'w').write(str(os.getpid())); time.sleep(60)\n",
+                encoding='utf-8',
+            )
+            setup = f"os.environ['HERDR_NIGHT_WATCH_TOOLS'] = {str(tools_dir)!r}"
+            child = self.start("    return {'ok': True}", setup)
+            child.stdin.write((json.dumps({'version': 1, 'op': 'quotas', 'id': 1, 'show_qwen': False}) + '\n').encode())
+            child.stdin.flush()
+            self.assertIn('quotas', self.response(child, timeout=2))
+
+            deadline = time.monotonic() + 4.0
+            while not pidfile.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(pidfile.exists(), 'quota fetcher did not start')
+            fetcher_pid = int(pidfile.read_text(encoding='utf-8').strip())
+
+            child.stdin.close()
+            self.assertTrue(self.response(child, timeout=4)['closed'])
+            child.wait(timeout=4)
+            stat = Path(f'/proc/{fetcher_pid}/stat')
+            self.assertTrue(not stat.exists() or stat.read_text().split()[2] == 'Z', f'live quota fetcher {fetcher_pid}')
+
 class WatcherStatusCompatibilityTests(unittest.TestCase):
     def test_existing_cli_and_payload_match_across_states(self):
         import importlib.util

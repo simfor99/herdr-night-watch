@@ -12,7 +12,7 @@ We often let Herdr run overnight because Compound Engineering plans can become v
 
 That handoff between “Herdr is finished” and “Windows may go to sleep” was not reliably solved before. Herdr Night Watch closes that gap: it monitors the agents fail-closed, makes the current state visible, and performs the selected power action only after a configurable warning period. The same compact window is also a useful “what is my computer doing right now?” surface: it shows the Herdr workload, real-time AI quota budgets (GLM, AGY, Codex) with dynamic pacing radar, CPU/RAM/GPU/VRAM and GPU power telemetry, weather for a chosen place, and the music that Windows currently considers active.
 
-The interface supports Deutsch and English. Change the language from the tray right-click menu under “Sprache / Language”. The live window also provides an attachable magnetic satellite dock for AI rate limits, bidirectional scaling with live size preview, and a compact system monitor for CPU, RAM, GPU, occupied VRAM, and NVIDIA GPU power use.
+The interface supports Deutsch and English. Change the language from the tray right-click menu under “Sprache / Language”. The live window also provides an attachable magnetic satellite dock for AI rate limits, bidirectional scaling with live size preview, and a compact system monitor for CPU, RAM, GPU, occupied VRAM, and separate CPU and NVIDIA GPU power readings.
 
 ## Agent support and setup
 
@@ -63,7 +63,19 @@ For a checkout of this repository, the path normally looks like `/home/your-name
 <br>
 ![Herdr Night Watch live status in English](https://github.com/simfor99/herdr-night-watch/releases/download/v0.1.40/live-status-en.png)
 
-The live window is intentionally compact: Herdr counts and the night-mode controls remain in the main panel, while the equal-width footer turns it into a quick system monitor without affecting the watcher. CPU, RAM, GPU, VRAM utilization, and NVIDIA GPU power use a soft traffic-light palette: green for normal load, pastel yellow for medium load, and pastel red for high load. Missing hardware telemetry is shown as `—` rather than guessed. The small upper-right control hood opens the last 30 completion actions and cycles the window between normal, always-on-top, and always-in-background modes. Its glass surfaces use a subtle top reflection to keep the dashboard calm but tactile. The tray menu lets you choose window opacity from 100% down to 10%.
+The live window keeps Herdr counts and night-mode controls in the main panel. The system monitor footer shows CPU and GPU utilization, RAM usage marked **R**, and video memory usage marked **V**. CPU watts come from the Windows Energy Meter for package 0. NVIDIA GPU watts come separately from `nvidia-smi`. Missing readings appear as `—` or are omitted from the compact display.
+
+| Reading | Color thresholds |
+| --- | --- |
+| Utilization | Green below 40%, pastel yellow from 40%, pastel red from 75% |
+| Temperature | Green below 80 °C, pastel yellow from 80 °C, pastel red from 90 °C |
+| CPU and GPU watts | Green below 50 W, blue from 50 W, pastel yellow from 100 W, pastel red from 200 W |
+
+On x86_64, CPU temperature is optional. Night Watch reads an existing session mapping with read-only access and expires readings after 30 seconds. The retired CPU helper stays disabled. If the mapping has no fresh reading, HWiNFO can display the temperature separately. Night Watch does not query HWiNFO directly.
+
+The AI limits dock reads quota snapshots through the persistent WSL status channel. The channel refreshes the samples in the background so status requests can continue. Older status helpers that explicitly report the quota operation as unsupported trigger the legacy quota queries.
+
+The small upper-right control hood opens the last 30 completion actions and cycles the window between normal, always-on-top, and always-in-background modes. Its glass surfaces use a subtle top reflection to keep the dashboard calm but tactile. The tray menu lets you choose window opacity from 100% down to 10%.
 
 ### Spotify, Tidal and other media players
 

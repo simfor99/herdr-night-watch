@@ -1810,6 +1810,8 @@ impl LiveStatusApp {
         let (media_command_tx, media_rx) = media::spawn_worker();
         let (weather_tx, weather_rx) = mpsc::channel();
         let (quota_tx, quota_rx) = mpsc::channel();
+        let session_locked = Arc::clone(&metrics_cancellation.session_locked);
+        session_locked.store(is_windows_session_locked(), Ordering::Release);
         let worker_cancellation = Arc::clone(&metrics_cancellation);
         thread::spawn(move || {
             let mut sampler =
@@ -1866,7 +1868,7 @@ impl LiveStatusApp {
             clock_second_hand_visible: window_settings::clock_second_hand_visible(),
             repaint_interval_ms: window_settings::live_status_repaint_interval_ms(),
             fourth_tile_mode: window_settings::live_status_fourth_tile_mode(),
-            session_locked: Arc::new(AtomicBool::new(is_windows_session_locked())),
+            session_locked,
             session_lock_monitor_stop: Arc::new(AtomicBool::new(false)),
             scale,
             last_saved_position: window_settings::live_status_position(),
@@ -2310,7 +2312,13 @@ fn run_system_metrics_sampling_loop(
         if cancellation.is_cancelled() {
             break;
         }
-        let metrics = sample();
+        // The entire row is informational. Avoid PDH and GPU subprocesses
+        // while locked; publish an empty row to discard stale readings.
+        let metrics = if cancellation.session_locked.load(Ordering::Acquire) {
+            SystemMetrics::default()
+        } else {
+            sample()
+        };
         if cancellation.is_cancelled() || metrics_tx.send(metrics).is_err() {
             break;
         }
@@ -2642,11 +2650,6 @@ impl eframe::App for LiveStatusApp {
                     self.language,
                     self.weather_reading.as_ref(),
                 );
-                if !self.status_available {
-                    ui.colored_label(YELLOW, self.language.text(
-                        "Status unbekannt – letzte Daten sind veraltet. Stopp bleibt verfügbar.",
-                        "Status unknown – previous data is stale. Stop remains available."));
-                }
                 let action = if self.status_available { action_for(&self.status) } else { NightAction::Stop };
                 let night_mode_active = !self.status_available || night_mode_active(&self.status);
                 let display_completion_action = completion_action_for_display(&self.status, self.pending_action);
@@ -2744,123 +2747,14 @@ impl eframe::App for LiveStatusApp {
                                 self.run_action(NightAction::SetWarningSeconds(seconds));
                             }
                             ui.add_space(5.0);
-                            let panel = glassy_frame(ui).show(ui, |ui| {
-                                // Keep the KPI card geometrically stable across
-                                // languages; English labels are fitted inside
-                                // the German-sized card instead of widening it.
-                                ui.set_width(KPI_PANEL_WIDTH - 24.0);
-                                let agents = agents_for(&self.status);
-                                if self.status_available && agents.available {
-                                    let old_spacing = ui.spacing().item_spacing.x;
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    let fourth = fourth_tile_for_mode(&agents.attention, agents.done, self.fourth_tile_mode);
-                                    ui.horizontal(|ui| {
-                                        metric(ui, self.language.text("Erkannt", "Detected"), agents.total, TEXT, false);
-                                        divider(ui);
-                                        metric(ui, self.language.text("Arbeitet", "Working"), agents.working, GREEN, false);
-                                        divider(ui);
-                                        metric(ui, self.language.text("Bereit", "Ready"), agents.idle, ACCENT, false);
-                                        divider(ui);
-                                        // Fourth tile: attention view when the watcher supports it,
-                                        // otherwise the raw finished count (never a fake "Für dich 0").
-                                        let (tile_rect, suppressed_blocked) = match fourth.clone() {
-                                            FourthTile::Attention { total, done, blocked, suppressed_blocked } => {
-                                                let (color, highlight) = if blocked > 0 {
-                                                    (YELLOW, false)
-                                                } else if done > 0 {
-                                                    (GREEN, true)
-                                                } else {
-                                                    (GRAY, false)
-                                                };
-                                                let rect = metric(
-                                                    ui,
-                                                    self.language.text("Für dich", "Attention"),
-                                                    total,
-                                                    color,
-                                                    highlight,
-                                                );
-                                                (rect, suppressed_blocked)
-                                            }
-                                            FourthTile::Finished { done } => {
-                                                let finished = done > 0;
-                                                let rect = metric(
-                                                    ui,
-                                                    self.language.text("Fertig", "Finished"),
-                                                    done,
-                                                    if finished { GREEN } else { GRAY },
-                                                    finished,
-                                                );
-                                                (rect, 0)
-                                            }
-                                        };
-                                        if suppressed_blocked > 0 {
-                                            // Blocked helpers stay visible even though they are not counted.
-                                            ui.painter().circle_filled(
-                                                egui::pos2(tile_rect.right() + 2.0, tile_rect.top() + 4.0),
-                                                3.5,
-                                                YELLOW,
-                                            );
-                                        }
-                                    });
-                                    ui.spacing_mut().item_spacing.x = old_spacing;
-                                    let fleet = FleetCounts {
-                                        total: agents.total,
-                                        working: agents.working,
-                                        idle: agents.idle,
-                                        blocked: agents.blocked,
-                                        unknown: agents.unknown,
-                                    };
-                                    let lines = match &fourth {
-                                        FourthTile::Attention { .. } => {
-                                            attention_tooltip_lines(fleet, &agents.attention, self.language)
-                                        }
-                                        FourthTile::Finished { done } => {
-                                            finished_tooltip_lines(fleet, *done, self.language)
-                                        }
-                                    };
-                                    let kpi_hover = ui.interact(
-                                        ui.min_rect(),
-                                        ui.id().with("kpi_attention_tooltip"),
-                                        egui::Sense::hover(),
-                                    );
-                                    let _ = kpi_hover.on_hover_text(lines.join("\n"));
-                                } else if self.status_available {
-                                    ui.colored_label(
-                                        YELLOW,
-                                        self.language.text(
-                                            "Herdr ist gerade nicht erreichbar",
-                                            "Herdr is currently unreachable",
-                                        ),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(self.language.text(
-                                            "Es wird keine Zahl geschätzt.",
-                                            "No number will be guessed.",
-                                        ))
-                                            .color(GRAY),
-                                    );
-                                } else {
-                                    // The status channel itself is disrupted
-                                    // (e.g. WSL restarted under the running
-                                    // app); do not claim Herdr is down when
-                                    // only our own pipe is.
-                                    ui.colored_label(
-                                        YELLOW,
-                                        self.language.text(
-                                            "Herdr-Status veraltet – Kanal gestört",
-                                            "Herdr status stale – channel disrupted",
-                                        ),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(self.language.text(
-                                            "Es wird keine Zahl geschätzt.",
-                                            "No number will be guessed.",
-                                        ))
-                                            .color(GRAY),
-                                    );
-                                }
-                            });
-                            window_chrome::glass_sheen(ui.painter(), panel.response.rect);
+                            let agents = agents_for(&self.status);
+                            kpi_panel(
+                                ui,
+                                self.status_available,
+                                agents,
+                                self.fourth_tile_mode,
+                                self.language,
+                            );
                         });
                         let moon_space = (ui.max_rect().right()
                             - MOON_RIGHT_INSET
@@ -5988,6 +5882,142 @@ fn gradient_color_at(rect: egui::Rect, point: egui::Pos2) -> egui::Color32 {
     )
 }
 
+fn kpi_channel_disrupted_tooltip(language: Language) -> &'static str {
+    language.text("Es wird keine Zahl geschätzt.", "No number will be guessed.")
+}
+
+fn kpi_panel(
+    ui: &mut egui::Ui,
+    status_available: bool,
+    agents: &AgentSummary,
+    fourth_tile_mode: FourthTileMode,
+    language: Language,
+) -> egui::Response {
+    let panel = glassy_frame(ui).show(ui, |ui| {
+        // Keep the KPI card geometrically stable across
+        // languages; English labels are fitted inside
+        // the German-sized card instead of widening it.
+        ui.set_width(KPI_PANEL_WIDTH - 24.0);
+        if status_available && agents.available {
+            let old_spacing = ui.spacing().item_spacing.x;
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let fourth = fourth_tile_for_mode(&agents.attention, agents.done, fourth_tile_mode);
+            ui.horizontal(|ui| {
+                metric(ui, language.text("Erkannt", "Detected"), agents.total, TEXT, false);
+                divider(ui);
+                metric(ui, language.text("Arbeitet", "Working"), agents.working, GREEN, false);
+                divider(ui);
+                metric(ui, language.text("Bereit", "Ready"), agents.idle, ACCENT, false);
+                divider(ui);
+                // Fourth tile: attention view when the watcher supports it,
+                // otherwise the raw finished count (never a fake "Für dich 0").
+                let (tile_rect, suppressed_blocked) = match fourth.clone() {
+                    FourthTile::Attention { total, done, blocked, suppressed_blocked } => {
+                        let (color, highlight) = if blocked > 0 {
+                            (YELLOW, false)
+                        } else if done > 0 {
+                            (GREEN, true)
+                        } else {
+                            (GRAY, false)
+                        };
+                        let rect = metric(
+                            ui,
+                            language.text("Für dich", "Attention"),
+                            total,
+                            color,
+                            highlight,
+                        );
+                        (rect, suppressed_blocked)
+                    }
+                    FourthTile::Finished { done } => {
+                        let finished = done > 0;
+                        let rect = metric(
+                            ui,
+                            language.text("Fertig", "Finished"),
+                            done,
+                            if finished { GREEN } else { GRAY },
+                            finished,
+                        );
+                        (rect, 0)
+                    }
+                };
+                if suppressed_blocked > 0 {
+                    // Blocked helpers stay visible even though they are not counted.
+                    ui.painter().circle_filled(
+                        egui::pos2(tile_rect.right() + 2.0, tile_rect.top() + 4.0),
+                        3.5,
+                        YELLOW,
+                    );
+                }
+            });
+            ui.spacing_mut().item_spacing.x = old_spacing;
+            let fleet = FleetCounts {
+                total: agents.total,
+                working: agents.working,
+                idle: agents.idle,
+                blocked: agents.blocked,
+                unknown: agents.unknown,
+            };
+            let lines = match &fourth {
+                FourthTile::Attention { .. } => {
+                    attention_tooltip_lines(fleet, &agents.attention, language)
+                }
+                FourthTile::Finished { done } => {
+                    finished_tooltip_lines(fleet, *done, language)
+                }
+            };
+            let kpi_hover = ui.interact(
+                ui.min_rect(),
+                ui.id().with("kpi_attention_tooltip"),
+                egui::Sense::hover(),
+            );
+            let _ = kpi_hover.on_hover_text(lines.join("\n"));
+        } else if status_available {
+            ui.colored_label(
+                YELLOW,
+                language.text(
+                    "Herdr ist gerade nicht erreichbar",
+                    "Herdr is currently unreachable",
+                ),
+            );
+            ui.label(
+                egui::RichText::new(language.text(
+                    "Es wird keine Zahl geschätzt.",
+                    "No number will be guessed.",
+                ))
+                .color(GRAY),
+            );
+        } else {
+            // The status channel itself is disrupted
+            // (e.g. WSL restarted under the running
+            // app); do not claim Herdr is down when
+            // only our own pipe is.
+            ui.colored_label(
+                YELLOW,
+                language.text(
+                    "Status unbekannt · Kanal gestört",
+                    "Status unknown · channel disrupted",
+                ),
+            );
+            ui.label(
+                egui::RichText::new(language.text(
+                    "Daten veraltet · Stopp verfügbar",
+                    "Data stale · stop available",
+                ))
+                .color(GRAY),
+            );
+            let kpi_hover = ui.interact(
+                ui.min_rect(),
+                ui.id().with("kpi_channel_disrupted_tooltip"),
+                egui::Sense::hover(),
+            );
+            let _ = kpi_hover.on_hover_text(kpi_channel_disrupted_tooltip(language));
+        }
+    });
+    window_chrome::glass_sheen(ui.painter(), panel.response.rect);
+    panel.response
+}
+
 fn metric(ui: &mut egui::Ui, label: &str, value: usize, color: egui::Color32, highlight: bool) -> egui::Rect {
     ui.vertical(|ui| {
         let value_text = value.to_string();
@@ -6057,30 +6087,166 @@ fn glowing_metric_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Co
     painter.text(rect.min, egui::Align2::LEFT_TOP, text, font, color);
 }
 
+fn system_metric_temperature_color(
+    temperature: Option<u8>,
+    fallback: egui::Color32,
+) -> egui::Color32 {
+    match temperature {
+        Some(90..) => PASTEL_RED,
+        Some(80..) => PASTEL_YELLOW,
+        Some(_) => PASTEL_GREEN,
+        None => fallback,
+    }
+}
+
+fn system_metric_watts_color(
+    watts: Option<u16>,
+    fallback: egui::Color32,
+) -> egui::Color32 {
+    match watts {
+        Some(200..) => PASTEL_RED,
+        Some(100..) => PASTEL_YELLOW,
+        Some(50..) => ACCENT,
+        Some(_) => PASTEL_GREEN,
+        None => fallback,
+    }
+}
+
 fn system_metric_text_galley(
     painter: &egui::Painter,
     text: String,
     font: egui::FontId,
     color: egui::Color32,
+    temperature: Option<u8>,
+    watts: Option<u16>,
+    watts_color: egui::Color32,
 ) -> std::sync::Arc<egui::Galley> {
-    let digit_width = ('0'..='9').map(|digit| {
-        painter.layout_no_wrap(digit.to_string(), font.clone(), color).size().x
-    }).fold(0.0_f32, f32::max);
+    // Query advances in one font lock. Avoid ten single-character layouts plus
+    // another layout per character every time the live window repaints.
     let mut job = egui::text::LayoutJob::default();
-    for character in text.chars() {
-        let padding = character == '\u{2007}';
-        let glyph = if padding { " ".to_owned() } else { character.to_string() };
-        let width = painter.layout_no_wrap(glyph.clone(), font.clone(), color).size().x;
-        job.append(&glyph, (if padding || character.is_ascii_digit() { digit_width - width } else { 0.0 }).max(0.0), egui::TextFormat {
-            font_id: font.clone(), color, ..Default::default()
-        });
-    }
+    let mut tint = color;
+    let mut separator_index = 0_u8;
+    painter.fonts_mut(|fonts| {
+        let digit_width = ('0'..='9')
+            .map(|c| fonts.glyph_width(&font, c))
+            .fold(0.0_f32, f32::max);
+        for character in text.chars() {
+            if character == '·' {
+                tint = match separator_index {
+                    0 if temperature.is_some() => {
+                        system_metric_temperature_color(temperature, color)
+                    }
+                    0 if watts.is_some() => watts_color,
+                    1 if watts.is_some() => watts_color,
+                    _ => color,
+                };
+                separator_index = separator_index.saturating_add(1);
+            }
+            let padding = character == '\u{2007}';
+            let glyph = if padding { ' ' } else { character };
+            let advance = if padding || character.is_ascii_digit() {
+                (digit_width - fonts.glyph_width(&font, glyph)).max(0.0)
+            } else {
+                0.0
+            };
+            job.append(
+                glyph.encode_utf8(&mut [0; 4]),
+                advance,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color: tint,
+                    ..Default::default()
+                },
+            );
+        }
+    });
     painter.layout_job(job)
 }
 
 fn system_metric_percent_value(value: Option<u8>) -> Option<String> {
     // A figure space has the width of a digit without showing a leading zero.
     value.map(|value| format!("{value:>2}%").replace(' ', "\u{2007}"))
+}
+
+struct MetricBadge {
+    icon: MetricIcon,
+    label: &'static str,
+    value: Option<String>,
+    temperature: Option<u8>,
+    watts: Option<u16>,
+    color: egui::Color32,
+    watts_color: egui::Color32,
+}
+
+fn metric_badges(m: SystemMetrics) -> [MetricBadge; 4] {
+    [
+        MetricBadge {
+            icon: MetricIcon::Cpu,
+            label: "CPU",
+            value: system_metric_percent_value(m.cpu_percent),
+            temperature: m.cpu_temperature_c,
+            watts: m.cpu_watts,
+            color: metric_color(m.cpu_percent),
+            watts_color: system_metric_watts_color(m.cpu_watts, TEXT),
+        },
+        MetricBadge {
+            icon: MetricIcon::Ram,
+            label: "",
+            value: system_metric_percent_value(m.ram_percent),
+            temperature: None,
+            watts: None,
+            color: metric_color(m.ram_percent),
+            watts_color: TEXT,
+        },
+        MetricBadge {
+            icon: MetricIcon::Gpu,
+            label: "GPU",
+            value: system_metric_percent_value(m.gpu_percent),
+            temperature: m.gpu_temperature_c,
+            watts: m.gpu_watts,
+            color: metric_color(m.gpu_percent),
+            watts_color: system_metric_watts_color(m.gpu_watts, TEXT),
+        },
+        MetricBadge {
+            icon: MetricIcon::Vram,
+            label: "",
+            value: system_metric_percent_value(m.vram_percent),
+            temperature: None,
+            watts: None,
+            color: metric_color(m.vram_percent),
+            watts_color: TEXT,
+        },
+    ]
+}
+
+fn metric_galleys(
+    ui: &egui::Ui,
+    badges: &[MetricBadge; 4],
+    compact: bool,
+    size: f32,
+) -> [std::sync::Arc<egui::Galley>; 4] {
+    let format = if compact {
+        system_metric_compact_display_text
+    } else {
+        system_metric_display_text
+    };
+    badges.each_ref().map(|badge| {
+        let text = format(
+            badge.label,
+            badge.value.as_deref(),
+            badge.temperature,
+            badge.watts,
+        );
+        system_metric_text_galley(
+            ui.painter(),
+            text,
+            egui::FontId::proportional(size),
+            badge.color,
+            badge.temperature,
+            badge.watts,
+            badge.watts_color,
+        )
+    })
 }
 
 fn system_metrics_row(ui: &mut egui::Ui, metrics: SystemMetrics, language: Language) -> f32 {
@@ -6090,100 +6256,59 @@ fn system_metrics_row(ui: &mut egui::Ui, metrics: SystemMetrics, language: Langu
     let right_inset = window.right() - ui.max_rect().right();
     let right_padding = (left_inset - right_inset - 1.0).max(0.0);
     let available = (ui.available_width() - right_padding).max(0.0);
-    let spacing = 4.0;
-    let cpu_value = system_metric_percent_value(metrics.cpu_percent);
-    let ram_value = system_metric_percent_value(metrics.ram_percent);
-    let gpu_value = system_metric_percent_value(metrics.gpu_percent);
-    let vram_value = system_metric_percent_value(metrics.vram_percent);
-    let power_value = metrics.gpu_watts.map(|value| format!("{value}W"));
-    let mut desired_widths = system_metric_badge_widths(ui, metrics);
-    if desired_widths.iter().sum::<f32>() + spacing * 4.0 > available {
-        desired_widths = [
-            ("CPU", cpu_value.as_deref(), metrics.cpu_temperature_c),
-            ("RAM", ram_value.as_deref(), None),
-            ("GPU", gpu_value.as_deref(), metrics.gpu_temperature_c),
-            ("VRAM", vram_value.as_deref(), None),
-            ("", power_value.as_deref(), None),
-        ].map(|(label, value, temperature)| {
-            system_metric_text_galley(ui.painter(),
-                system_metric_compact_display_text(label, value, temperature),
-                egui::FontId::proportional(11.0),
-                GRAY,
-            ).size().x + 18.0
+    let mut badges = metric_badges(metrics);
+    let mut icons = [true; 4];
+    let mut galleys = metric_galleys(ui, &badges, false, 11.0);
+    // Drop processor pictograms first before replacing R/V chips with letters
+    // or reducing the type size.
+    let mut size = 11.0;
+    let mut compact = false;
+    let desired_widths = loop {
+        let widths = std::array::from_fn::<_, 4, _>(|i| {
+            galleys[i].size().x + if icons[i] { 18.0 } else { 2.0 }
         });
-    }
-    let spacing = ((available - desired_widths.iter().sum::<f32>()) / 4.0).max(0.0);
-    let item_widths = system_metric_item_widths(available, desired_widths, spacing);
-    let old_spacing = ui.spacing().item_spacing.x;
-    ui.spacing_mut().item_spacing.x = spacing;
-    let power_layout = ui
-        .horizontal(|ui| {
-            system_metric_badge(
-                ui,
-                item_widths[0],
-                MetricIcon::Cpu,
-                "CPU",
-                cpu_value,
-                metrics.cpu_temperature_c,
-                metric_color(metrics.cpu_percent),
-                language,
-                false,
-            );
-            system_metric_badge(
-                ui,
-                item_widths[1],
-                MetricIcon::Ram,
-                "RAM",
-                ram_value,
-                None,
-                metric_color(metrics.ram_percent),
-                language,
-                false,
-            );
-            system_metric_badge(
-                ui,
-                item_widths[2],
-                MetricIcon::Gpu,
-                "GPU",
-                gpu_value,
-                metrics.gpu_temperature_c,
-                metric_color(metrics.gpu_percent),
-                language,
-                false,
-            );
-            system_metric_badge(
-                ui,
-                item_widths[3],
-                MetricIcon::Vram,
-                "VRAM",
-                vram_value,
-                None,
-                metric_color(metrics.vram_percent),
-                language,
-                false,
-            );
-            system_metric_badge(
-                ui,
-                item_widths[4],
-                MetricIcon::Power,
-                "",
-                power_value.clone(),
-                None,
-                metric_color(metrics.gpu_power_percent),
-                language,
-                false,
-            )
-        })
-        .inner;
-    ui.spacing_mut().item_spacing.x = old_spacing;
-    power_layout.text_right
+        if widths.iter().sum::<f32>() + 12.0 <= available || size <= 8.0 {
+            break widths;
+        }
+        if !compact {
+            compact = true;
+            galleys = metric_galleys(ui, &badges, true, size);
+        } else if icons[0] {
+            icons[0] = false;
+            icons[2] = false;
+        } else if icons[1] {
+            icons[1] = false;
+            badges[1].label = "R";
+            galleys = metric_galleys(ui, &badges, true, size);
+        } else if icons[3] {
+            // Keep the V visible even when the chip frame no longer fits.
+            icons[3] = false;
+            badges[3].label = "V";
+            galleys = metric_galleys(ui, &badges, true, size);
+        } else {
+            size -= 0.5;
+            galleys = metric_galleys(ui, &badges, true, size);
+        }
+    };
+    let spacing = ((available - desired_widths.iter().sum::<f32>()) / 3.0).max(0.0);
+    let widths = system_metric_item_widths(available, desired_widths, spacing);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = spacing;
+        let mut right = 0.0;
+        for (i, (badge, galley)) in badges.into_iter().zip(galleys).enumerate() {
+            right =
+                system_metric_badge(ui, widths[i], badge, language, icons[i], galley).text_right;
+        }
+        right
+    })
+    .inner
 }
 
 fn system_metric_item_widths(
     available_width: f32,
-    desired_widths: [f32; 5],
+    desired_widths: [f32; 4],
     spacing: f32,
-) -> [f32; 5] {
+) -> [f32; 4] {
     let spacing_count = (desired_widths.len() - 1) as f32;
     let content_width = (available_width - spacing * spacing_count).max(0.0);
     let desired_total = desired_widths.iter().sum::<f32>();
@@ -6196,41 +6321,27 @@ fn system_metric_item_widths(
     }
 }
 
-fn system_metric_badge_widths(ui: &egui::Ui, metrics: SystemMetrics) -> [f32; 5] {
-    // Size columns for the values on screen, rather than reserving space for
-    // 255-degree temperatures and 65535 watts at the expense of readable labels.
-    let cpu = system_metric_percent_value(metrics.cpu_percent);
-    let ram = system_metric_percent_value(metrics.ram_percent);
-    let gpu = system_metric_percent_value(metrics.gpu_percent);
-    let vram = system_metric_percent_value(metrics.vram_percent);
-    let power = metrics.gpu_watts.map(|value| format!("{value}W"));
-    [
-        system_metric_badge_width(ui, "CPU", cpu.as_deref(), metrics.cpu_temperature_c, metric_color(metrics.cpu_percent), false),
-        system_metric_badge_width(ui, "RAM", ram.as_deref(), None, metric_color(metrics.ram_percent), false),
-        system_metric_badge_width(ui, "GPU", gpu.as_deref(), metrics.gpu_temperature_c, metric_color(metrics.gpu_percent), false),
-        system_metric_badge_width(ui, "VRAM", vram.as_deref(), None, metric_color(metrics.vram_percent), false),
-        system_metric_badge_width(ui, "", power.as_deref(), None, metric_color(metrics.gpu_power_percent), false),
-    ]
-}
-
-fn system_metric_badge_width(
-    ui: &egui::Ui,
+fn format_metric_text(
     label: &str,
     value: Option<&str>,
     temperature_c: Option<u8>,
-    color: egui::Color32,
-    center_content: bool,
-) -> f32 {
-    let text = system_metric_display_text(label, value, temperature_c);
-    let text_width = system_metric_text_galley(ui.painter(), text, egui::FontId::proportional(11.0), color)
-        .size()
-        .x;
+    watts: Option<u16>,
+    separator: &str,
+) -> String {
+    let mut body = value.unwrap_or("—").to_owned();
+    if let Some(temperature) = temperature_c {
+        body.push_str(separator);
+        body.push_str(&format!("{temperature}°"));
+    }
+    if let Some(watts) = watts {
+        body.push_str(separator);
+        body.push_str(&format!("{watts}W"));
+    }
 
-    if center_content {
-        text_width + 38.0
+    if label.is_empty() {
+        body
     } else {
-        // Account for the leading icon and keep all text inside its badge rectangle.
-        text_width + 18.0
+        format!("{label} {body}")
     }
 }
 
@@ -6238,73 +6349,19 @@ fn system_metric_display_text(
     label: &str,
     value: Option<&str>,
     temperature_c: Option<u8>,
+    watts: Option<u16>,
 ) -> String {
-    let value = match (value, temperature_c) {
-        (Some(value), Some(temperature)) => format!("{value} · {temperature}°"),
-        (Some(value), None) => value.to_owned(),
-        (None, Some(temperature)) => format!("— · {temperature}°"),
-        (None, None) => "—".into(),
-    };
-
-    if label.is_empty() {
-        value
-    } else {
-        format!("{label} {value}")
-    }
+    format_metric_text(label, value, temperature_c, watts, " · ")
 }
 
 fn system_metric_compact_display_text(
     label: &str,
     value: Option<&str>,
     temperature_c: Option<u8>,
+    watts: Option<u16>,
 ) -> String {
-    let value = match (value, temperature_c) {
-        (Some(value), Some(temperature)) => format!("{value}·{temperature}°"),
-        (Some(value), None) => value.to_owned(),
-        (None, Some(temperature)) => format!("—·{temperature}°"),
-        (None, None) => "—".into(),
-    };
     // Compact spacing may save room, but the metric must remain identifiable.
-    if label.is_empty() {
-        value
-    } else {
-        format!("{label} {value}")
-    }
-}
-
-fn system_metric_badge_text_layout(
-    painter: &egui::Painter,
-    full_text: String,
-    compact_text: String,
-    color: egui::Color32,
-    available_width: f32,
-) -> (String, egui::FontId) {
-    const FONT_SIZE: f32 = 11.0;
-
-    let available_width = available_width.max(0.0);
-    let text_width = |text: &str, font_size: f32| {
-        system_metric_text_galley(painter,
-                text.to_owned(),
-                egui::FontId::proportional(font_size),
-                color,
-            )
-            .size()
-            .x
-    };
-
-    if text_width(&full_text, FONT_SIZE) <= available_width {
-        return (full_text, egui::FontId::proportional(FONT_SIZE));
-    }
-    if text_width(&compact_text, FONT_SIZE) <= available_width {
-        return (compact_text, egui::FontId::proportional(FONT_SIZE));
-    }
-
-    let ellipsis = "…";
-    if text_width(ellipsis, FONT_SIZE) <= available_width {
-        (ellipsis.into(), egui::FontId::proportional(FONT_SIZE))
-    } else {
-        (String::new(), egui::FontId::proportional(FONT_SIZE))
-    }
+    format_metric_text(label, value, temperature_c, watts, "·")
 }
 
 fn media_info_row(
@@ -9526,7 +9583,6 @@ enum MetricIcon {
     Gpu,
     Vram,
     Ram,
-    Power,
 }
 
 #[derive(Clone, Copy)]
@@ -9538,112 +9594,62 @@ struct SystemMetricBadgeLayout {
     text_right: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn system_metric_badge(
     ui: &mut egui::Ui,
     width: f32,
-    icon: MetricIcon,
-    label: &str,
-    value: Option<String>,
-    temperature_c: Option<u8>,
-    color: egui::Color32,
+    badge: MetricBadge,
     language: Language,
-    center_content: bool,
+    show_icon: bool,
+    galley: std::sync::Arc<egui::Galley>,
 ) -> SystemMetricBadgeLayout {
-    let tooltip = match (value.as_deref(), temperature_c) {
-        (value, Some(temperature)) => {
-            let utilization =
-                value.unwrap_or_else(|| language.text("nicht verfügbar", "unavailable"));
-            format!(
-                "{label} {}: {utilization}\n{label} {}: {temperature}°C",
-                language.text("Auslastung", "utilization"),
-                language.text("Temperatur", "temperature")
-            )
-        }
-        (Some(value), None) if matches!(icon, MetricIcon::Vram) => {
-            format!(
-                "{}{}",
-                language.text("VRAM-Auslastung: ", "VRAM utilization: "),
-                value
-            )
-        }
-        (Some(value), None) if label.is_empty() => {
-            format!(
-                "{}{}",
-                language.text("Grafikkartenverbrauch: ", "GPU power draw: "),
-                value
-            )
-        }
-        (Some(value), None) => format!(
-            "{label} {}: {value}",
-            language.text("Auslastung", "utilization")
-        ),
-        (None, None) if matches!(icon, MetricIcon::Vram) => language
-            .text(
-                "VRAM-Wert ist momentan nicht verfügbar.",
-                "VRAM value is currently unavailable.",
-            )
-            .into(),
-        (None, None) if label.is_empty() => language
-            .text(
-                "Grafikkartenverbrauch ist für diese Hardware nicht verfügbar.",
-                "GPU power draw is unavailable on this hardware.",
-            )
-            .into(),
-        (None, None) => format!(
-            "{label} {}",
-            language.text("ist momentan nicht verfügbar.", "is currently unavailable.")
-        ),
-    };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::hover());
-    let has_value = value.is_some() || temperature_c.is_some();
-    let value = value.as_deref();
-    let text_color = if has_value { color } else { GRAY };
-    let full_text = system_metric_display_text(label, value, temperature_c);
-    let full_text_width = system_metric_text_galley(ui.painter(),
-            full_text.clone(),
-            egui::FontId::proportional(11.0),
-            text_color,
-        )
-        .size()
-        .x;
-    let center_content = center_content && width >= full_text_width + 34.0;
-    let available_text_width = if center_content {
-        width - 34.0
+    if show_icon {
+        draw_metric_icon(
+            ui.painter(),
+            badge.icon,
+            egui::pos2(rect.left() + 7.0, rect.center().y),
+            badge.color,
+        );
+    }
+    let text_left = rect.left() + if show_icon { 17.0 } else { 1.0 };
+    // A caller can still supply an individual rectangle below our minimum
+    // window width. Use the actual selected font and never overlap its neighbor.
+    let available = (rect.right() - text_left - 1.0).max(0.0);
+    let galley = if galley.size().x > available + 0.1 {
+        let font = galley.job.sections[0].format.font_id.clone();
+        let compact = system_metric_compact_display_text(
+            badge.label,
+            badge.value.as_deref(),
+            badge.temperature,
+            badge.watts,
+        );
+        let mut shorter = system_metric_text_galley(
+            ui.painter(),
+            compact,
+            font.clone(),
+            badge.color,
+            badge.temperature,
+            badge.watts,
+            badge.watts_color,
+        );
+        if shorter.size().x > available {
+            shorter = ui
+                .painter()
+                .layout_no_wrap("…".into(), font.clone(), badge.color);
+            if shorter.size().x > available {
+                shorter = ui
+                    .painter()
+                    .layout_no_wrap(String::new(), font, badge.color);
+            }
+        }
+        shorter
     } else {
-        width - 18.0
+        galley
     };
-    let (text, font) = system_metric_badge_text_layout(
-        ui.painter(),
-        full_text,
-        system_metric_compact_display_text(label, value, temperature_c),
-        text_color,
-        available_text_width,
-    );
-    let text_width = system_metric_text_galley(ui.painter(), text.clone(), font.clone(), text_color)
-        .size()
-        .x;
-    let text_left = if center_content {
-        rect.center().x - 5.0 - text_width / 2.0
-    } else {
-        rect.left() + 17.0
-    };
-    let icon_x = if center_content {
-        text_left - 10.0
-    } else {
-        rect.left() + 7.0
-    };
-    draw_metric_icon(
-        ui.painter(),
-        icon,
-        egui::pos2(icon_x, rect.center().y),
-        color,
-    );
-    let text_galley = system_metric_text_galley(ui.painter(), text, font, text_color);
     let text_shape = egui::epaint::TextShape::new(
-        egui::pos2(text_left, rect.center().y - text_galley.size().y / 2.0),
-        text_galley,
-        text_color,
+        egui::pos2(text_left, rect.center().y - galley.size().y / 2.0),
+        galley,
+        badge.color,
     );
     let text_right = if text_shape.galley.is_empty() {
         text_left
@@ -9651,8 +9657,89 @@ fn system_metric_badge(
         text_shape.visual_bounding_rect().right().min(rect.right())
     };
     ui.painter().with_clip_rect(rect).add(text_shape);
-    let _ = response.on_hover_text(tooltip);
+    response.on_hover_ui(|ui| {
+        ui.label(metric_tooltip(&badge, language));
+    });
     SystemMetricBadgeLayout { rect, text_right }
+}
+
+fn metric_tooltip(badge: &MetricBadge, language: Language) -> String {
+    let label = badge.label;
+    match badge.icon {
+        MetricIcon::Ram => match badge.value.as_deref() {
+            Some(value) => format!(
+                "RAM {}: {value}",
+                language.text("Auslastung", "utilization")
+            ),
+            None => format!(
+                "RAM {}",
+                language.text("ist momentan nicht verfügbar.", "is currently unavailable.")
+            ),
+        },
+        MetricIcon::Vram => match badge.value.as_deref() {
+            Some(value) => format!(
+                "{}{value}",
+                language.text("Grafikspeicher (VRAM): ", "Video memory (VRAM): ")
+            ),
+            None => language
+                .text(
+                    "VRAM-Wert ist momentan nicht verfügbar.",
+                    "VRAM value is currently unavailable.",
+                )
+                .into(),
+        },
+        MetricIcon::Cpu | MetricIcon::Gpu => {
+            let utilization = badge
+                .value
+                .as_deref()
+                .unwrap_or_else(|| language.text("nicht verfügbar", "unavailable"));
+            let mut lines = vec![format!(
+                "{label} {}: {utilization}",
+                language.text("Auslastung", "utilization")
+            )];
+            if let Some(temperature) = badge.temperature {
+                lines.push(format!(
+                    "{label} {}: {temperature}°C",
+                    language.text("Temperatur", "temperature")
+                ));
+            }
+            let power_line = match (badge.icon, badge.watts) {
+                (MetricIcon::Cpu, Some(watts)) => format!(
+                    "{}{watts}W",
+                    language.text("CPU-Verbrauch: ", "CPU power draw: ")
+                ),
+                (MetricIcon::Cpu, None) => language
+                    .text(
+                        "CPU-Verbrauch ist für diese Hardware nicht verfügbar.",
+                        "CPU power draw is unavailable on this hardware.",
+                    )
+                    .into(),
+                (MetricIcon::Gpu, Some(watts)) => format!(
+                    "{}{watts}W",
+                    language.text("Grafikkartenverbrauch: ", "GPU power draw: ")
+                ),
+                (MetricIcon::Gpu, None) => language
+                    .text(
+                        "Grafikkartenverbrauch ist für diese Hardware nicht verfügbar.",
+                        "GPU power draw is unavailable on this hardware.",
+                    )
+                    .into(),
+                _ => unreachable!(),
+            };
+            lines.push(power_line);
+            if badge.watts.is_some() {
+                lines.push(
+                    language
+                        .text(
+                            "Leistungsskala: 0-49 W Grün, 50-99 W Hellblau, 100-199 W Gelb, ab 200 W Rot",
+                            "Power scale: 0-49 W green, 50-99 W light blue, 100-199 W yellow, 200+ W red",
+                        )
+                        .into(),
+                );
+            }
+            lines.join("\n")
+        }
+    }
 }
 
 fn draw_metric_icon(
@@ -9664,12 +9751,12 @@ fn draw_metric_icon(
     let stroke = egui::Stroke::new(1.1, color);
     match icon {
         MetricIcon::Cpu | MetricIcon::Vram | MetricIcon::Ram => {
-            let size = if matches!(icon, MetricIcon::Cpu) {
-                7.0
-            } else {
-                8.0
+            let size = match icon {
+                MetricIcon::Cpu => egui::Vec2::splat(7.0),
+                MetricIcon::Ram | MetricIcon::Vram => egui::vec2(11.0, 9.0),
+                _ => egui::Vec2::splat(8.0),
             };
-            let body = egui::Rect::from_center_size(center, egui::vec2(size, size));
+            let body = egui::Rect::from_center_size(center, size);
             painter.rect_stroke(body, 1.2, stroke, egui::StrokeKind::Inside);
             for offset in [-3.0, 0.0, 3.0] {
                 painter.line_segment(
@@ -9687,14 +9774,37 @@ fn draw_metric_icon(
                     stroke,
                 );
             }
-            if matches!(icon, MetricIcon::Vram) {
-                painter.text(
-                    center,
-                    egui::Align2::CENTER_CENTER,
-                    "GPU",
-                    egui::FontId::proportional(4.5),
-                    color,
+            if matches!(icon, MetricIcon::Ram) {
+                // The R is part of the memory chip, leaving the full name for hover.
+                painter.add(egui::Shape::line(
+                    vec![
+                        center + egui::vec2(-2.0, 2.2),
+                        center + egui::vec2(-2.0, -2.2),
+                        center + egui::vec2(1.2, -2.2),
+                        center + egui::vec2(2.0, -1.4),
+                        center + egui::vec2(2.0, -0.4),
+                        center + egui::vec2(1.2, 0.2),
+                        center + egui::vec2(-2.0, 0.2),
+                    ],
+                    stroke,
+                ));
+                painter.line_segment(
+                    [
+                        center + egui::vec2(0.2, 0.2),
+                        center + egui::vec2(2.2, 2.2),
+                    ],
+                    stroke,
                 );
+            } else if matches!(icon, MetricIcon::Vram) {
+                // The V is part of the memory chip, leaving the full name for hover.
+                painter.add(egui::Shape::line(
+                    vec![
+                        center + egui::vec2(-2.2, -2.2),
+                        center + egui::vec2(0.0, 2.2),
+                        center + egui::vec2(2.2, -2.2),
+                    ],
+                    stroke,
+                ));
             }
         }
         MetricIcon::Gpu => {
@@ -9721,21 +9831,6 @@ fn draw_metric_icon(
                 ],
                 stroke,
             );
-        }
-        MetricIcon::Power => {
-            let points = vec![
-                egui::pos2(center.x + 2.0, center.y - 7.0),
-                egui::pos2(center.x - 2.0, center.y - 1.0),
-                egui::pos2(center.x + 1.0, center.y - 1.0),
-                egui::pos2(center.x - 2.0, center.y + 7.0),
-                egui::pos2(center.x + 4.0, center.y - 2.0),
-                egui::pos2(center.x + 1.0, center.y - 2.0),
-            ];
-            painter.add(egui::Shape::convex_polygon(
-                points,
-                color,
-                egui::Stroke::NONE,
-            ));
         }
     }
 }
@@ -9896,6 +9991,331 @@ mod tests {
     }
 
     #[test]
+    fn locked_session_pauses_hardware_reads_and_resumes_on_unlock() {
+        let (tx, rx) = mpsc::channel();
+        let cancellation = system_metrics::CancellationToken::new();
+        cancellation.session_locked.store(true, Ordering::Release);
+        let mut reads = 0;
+        run_system_metrics_sampling_loop(
+            tx,
+            &cancellation,
+            || {
+                reads += 1;
+                SystemMetrics {
+                    cpu_temperature_c: Some(67),
+                    ..Default::default()
+                }
+            },
+            |_| !cancellation.session_locked.swap(false, Ordering::AcqRel),
+        );
+        assert_eq!(reads, 1);
+        assert!(rx.recv().unwrap().cpu_temperature_c.is_none());
+        assert_eq!(rx.recv().unwrap().cpu_temperature_c, Some(67));
+    }
+
+    fn assert_ram_chip_before(shapes: &[egui::epaint::ClippedShape], percent_left: f32) {
+        let r = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Path(path) if path.points.len() == 7 && !path.closed => {
+                    Some(&path.points)
+                }
+                _ => None,
+            })
+            .expect("R must identify the RAM percentage");
+        assert_eq!(r[0].x, r[1].x);
+        assert!(r[2].x > r[1].x && r[3].x > r[2].x);
+        assert!((5.0..12.0).contains(&(percent_left - r[3].x)));
+        assert!(
+            shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(rect) if r.iter().all(|p| rect.rect.contains(*p))
+            )),
+            "The R must be inside a memory chip"
+        );
+    }
+
+    fn assert_vram_chip_before(shapes: &[egui::epaint::ClippedShape], percent_left: f32) {
+        let v = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Path(path) if path.points.len() == 3 && !path.closed => {
+                    Some(&path.points)
+                }
+                _ => None,
+            })
+            .expect("V must identify the video memory percentage");
+        assert!(v[0].x < v[1].x && v[1].x < v[2].x);
+        assert!(v[0].y == v[2].y && v[1].y > v[0].y);
+        assert!((5.0..12.0).contains(&(percent_left - v[2].x)));
+        assert!(
+            shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if v.iter().all(|p| r.rect.contains(*p))
+            )),
+            "The V must be inside a memory chip"
+        );
+    }
+
+    #[test]
+    fn vram_chip_keeps_the_full_tooltip_in_both_languages() {
+        let metrics = SystemMetrics {
+            vram_percent: Some(31),
+            ..Default::default()
+        };
+        let badge = &metric_badges(metrics)[3];
+        assert_eq!(
+            metric_tooltip(badge, Language::German),
+            "Grafikspeicher (VRAM): 31%"
+        );
+        assert_eq!(
+            metric_tooltip(badge, Language::English),
+            "Video memory (VRAM): 31%"
+        );
+        let absent = &metric_badges(SystemMetrics::default())[3];
+        assert!(metric_tooltip(absent, Language::German).starts_with("VRAM"));
+    }
+
+    #[test]
+    fn cpu_and_gpu_watts_colors_follow_absolute_power_scale_boundaries() {
+        for (watts, expected) in [
+            (None, TEXT),
+            (Some(0), PASTEL_GREEN),
+            (Some(49), PASTEL_GREEN),
+            (Some(50), ACCENT),
+            (Some(99), ACCENT),
+            (Some(100), PASTEL_YELLOW),
+            (Some(199), PASTEL_YELLOW),
+            (Some(200), PASTEL_RED),
+            (Some(1000), PASTEL_RED),
+        ] {
+            assert_eq!(system_metric_watts_color(watts, TEXT), expected);
+            let badges = metric_badges(SystemMetrics {
+                cpu_watts: watts,
+                gpu_watts: watts,
+                gpu_power_percent: Some(95),
+                ..Default::default()
+            });
+            assert_eq!(badges[0].watts_color, expected);
+            assert_eq!(badges[2].watts_color, expected);
+        }
+    }
+
+    #[test]
+    fn cpu_ram_and_gpu_tooltips_report_watts_and_unavailable_in_both_languages() {
+        let present = SystemMetrics {
+            cpu_percent: Some(58),
+            cpu_temperature_c: Some(91),
+            cpu_watts: Some(134),
+            ram_percent: Some(93),
+            gpu_percent: Some(14),
+            gpu_temperature_c: Some(54),
+            gpu_watts: Some(26),
+            gpu_power_percent: Some(30),
+            vram_percent: Some(31),
+        };
+        let badges = metric_badges(present);
+        assert_eq!(
+            metric_tooltip(&badges[0], Language::German),
+            "CPU Auslastung: 58%\nCPU Temperatur: 91°C\nCPU-Verbrauch: 134W\nLeistungsskala: 0-49 W Grün, 50-99 W Hellblau, 100-199 W Gelb, ab 200 W Rot"
+        );
+        assert_eq!(
+            metric_tooltip(&badges[0], Language::English),
+            "CPU utilization: 58%\nCPU temperature: 91°C\nCPU power draw: 134W\nPower scale: 0-49 W green, 50-99 W light blue, 100-199 W yellow, 200+ W red"
+        );
+        assert_eq!(
+            metric_tooltip(&badges[1], Language::German),
+            "RAM Auslastung: 93%"
+        );
+        assert_eq!(
+            metric_tooltip(&badges[1], Language::English),
+            "RAM utilization: 93%"
+        );
+        assert_eq!(
+            metric_tooltip(&badges[2], Language::German),
+            "GPU Auslastung: 14%\nGPU Temperatur: 54°C\nGrafikkartenverbrauch: 26W\nLeistungsskala: 0-49 W Grün, 50-99 W Hellblau, 100-199 W Gelb, ab 200 W Rot"
+        );
+        assert_eq!(
+            metric_tooltip(&badges[2], Language::English),
+            "GPU utilization: 14%\nGPU temperature: 54°C\nGPU power draw: 26W\nPower scale: 0-49 W green, 50-99 W light blue, 100-199 W yellow, 200+ W red"
+        );
+
+        let absent = metric_badges(SystemMetrics::default());
+        assert_eq!(
+            system_metric_display_text(
+                absent[0].label,
+                absent[0].value.as_deref(),
+                absent[0].temperature,
+                absent[0].watts
+            ),
+            "CPU —"
+        );
+        assert!(metric_tooltip(&absent[0], Language::German).contains("nicht verfügbar"));
+        assert!(metric_tooltip(&absent[0], Language::English).contains("unavailable"));
+        assert!(metric_tooltip(&absent[1], Language::German).contains("RAM"));
+        assert!(metric_tooltip(&absent[2], Language::German).contains("nicht verfügbar"));
+        assert!(metric_tooltip(&absent[2], Language::English).contains("unavailable"));
+    }
+
+    #[test]
+    fn processor_watts_remain_independent_with_missing_sensors() {
+        for (cpu_watts, gpu_watts, expected_cpu, expected_gpu) in [
+            (Some(134), None, "CPU 58%·134W", "GPU 14%"),
+            (None, Some(26), "CPU 58%", "GPU 14%·26W"),
+            (Some(0), Some(0), "CPU 58%·0W", "GPU 14%·0W"),
+        ] {
+            let badges = metric_badges(SystemMetrics {
+                cpu_percent: Some(58),
+                gpu_percent: Some(14),
+                cpu_watts,
+                gpu_watts,
+                ..Default::default()
+            });
+            for (badge, expected) in [(&badges[0], expected_cpu), (&badges[2], expected_gpu)] {
+                assert_eq!(
+                    system_metric_compact_display_text(
+                        badge.label,
+                        badge.value.as_deref(),
+                        badge.temperature,
+                        badge.watts,
+                    ),
+                    expected
+                );
+                assert_eq!(
+                    metric_tooltip(badge, Language::English).contains("unavailable"),
+                    badge.watts.is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn system_metrics_fit_both_temperatures_without_clipping_or_hiding_values() {
+        let normal = SystemMetrics {
+            cpu_percent: Some(59),
+            ram_percent: Some(93),
+            gpu_percent: Some(12),
+            vram_percent: Some(27),
+            cpu_temperature_c: Some(91),
+            gpu_temperature_c: Some(39),
+            cpu_watts: Some(134),
+            gpu_watts: Some(30),
+            gpu_power_percent: Some(50),
+        };
+        let maximum = SystemMetrics {
+            cpu_percent: Some(100),
+            ram_percent: Some(100),
+            gpu_percent: Some(100),
+            vram_percent: Some(100),
+            cpu_temperature_c: Some(105),
+            gpu_temperature_c: Some(100),
+            cpu_watts: Some(1000),
+            gpu_watts: Some(1000),
+            gpu_power_percent: Some(90),
+        };
+        for (width, metrics) in [
+            (365., normal),
+            (360., normal),
+            (330., maximum),
+            (300., maximum),
+        ] {
+            for scale in [1.0, 1.5, 2.0] {
+                let context = egui::Context::default();
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 40.0),
+                    )),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let output = context.run_ui(input, |ui| {
+                    system_metrics_row(ui, metrics, Language::German);
+                });
+                assert_eq!(output.pixels_per_point, scale);
+                assert!((context.content_rect().width() - width).abs() < 0.5);
+                let mut right = 0.0;
+                let mut texts = Vec::new();
+                for clipped in &output.shapes {
+                    let egui::Shape::Text(text) = &clipped.shape else {
+                        continue;
+                    };
+                    if texts.len() == 1 && !text.galley.text().starts_with("R ") {
+                        assert_ram_chip_before(&output.shapes, text.pos.x);
+                    }
+                    if texts.len() == 3 && !text.galley.text().starts_with("V ") {
+                        assert_vram_chip_before(&output.shapes, text.pos.x);
+                    }
+                    let bounds = text.visual_bounding_rect();
+                    assert!(
+                        bounds.left() >= right
+                            && bounds.right() <= width
+                            && bounds.right() <= clipped.clip_rect.right() + 0.01,
+                        "width {width} scale {scale}: {:?} {bounds:?} vs {:?}",
+                        text.galley.text(),
+                        clipped.clip_rect
+                    );
+                    right = bounds.right();
+                    texts.push(text.galley.text().replace(' ', ""));
+                }
+                assert_eq!(texts.len(), 4);
+                let expected = if width >= 360. {
+                    ["CPU59%·91°·134W", "93%", "GPU12%·39°·30W", "27%"]
+                } else {
+                    ["CPU100%·105°·1000W", "R100%", "GPU100%·100°·1000W", "V100%"]
+                };
+                for (i, label) in expected.iter().enumerate() {
+                    assert!(
+                        texts[i] == *label
+                            || ((i == 1 || i == 3) && width < 360. && texts[i] == "100%"),
+                        "{width} {scale} {texts:?}"
+                    );
+                }
+                let cpu = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text().starts_with("CPU") => {
+                            Some(&t.galley.job.sections)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    cpu.first().unwrap().format.color,
+                    metric_color(metrics.cpu_percent)
+                );
+                assert!(cpu.iter().any(|section| section.format.color == PASTEL_RED));
+                assert_eq!(
+                    cpu.last().unwrap().format.color,
+                    system_metric_watts_color(metrics.cpu_watts, TEXT)
+                );
+
+                let gpu = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text().starts_with("GPU") => {
+                            Some(&t.galley.job.sections)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    gpu.first().unwrap().format.color,
+                    metric_color(metrics.gpu_percent)
+                );
+                assert_eq!(
+                    gpu.last().unwrap().format.color,
+                    system_metric_watts_color(metrics.gpu_watts, TEXT)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn system_metrics_row_keeps_labels_at_normal_window_width() {
         let context = egui::Context::default();
         let metrics = SystemMetrics {
@@ -9904,6 +10324,7 @@ mod tests {
             gpu_percent: Some(18),
             vram_percent: Some(10),
             gpu_temperature_c: Some(35),
+            cpu_watts: Some(134),
             gpu_watts: Some(29),
             ..Default::default()
         };
@@ -9932,15 +10353,37 @@ mod tests {
                 .iter()
                 .filter_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) => {
-                        if text.galley.text() != "GPU" {
-                            assert!(text.galley.job.sections.iter().all(|section| section.format.font_id.size == 11.0));
-                        }
+                        assert!(
+                            text.galley.job.sections.iter().all(|section| section
+                                .format
+                                .font_id
+                                .size
+                                == 11.0)
+                        );
                         Some(text.galley.text())
-                    },
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            for label in ["CPU ", "RAM ", "GPU ", "VRAM "] {
+            let ram_left = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "90%" => Some(t.pos.x),
+                    _ => None,
+                })
+                .expect("RAM percentage must be shown without a duplicate label");
+            assert_ram_chip_before(&output.shapes, ram_left);
+            let vram_left = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "10%" => Some(t.pos.x),
+                    _ => None,
+                })
+                .expect("VRAM percentage must be shown without a duplicate label");
+            assert_vram_chip_before(&output.shapes, vram_left);
+            for label in ["CPU ", "GPU "] {
                 assert!(
                     texts.iter().any(|text| text.starts_with(label)),
                     "metric label {label:?} disappeared: {texts:?}"
@@ -9963,16 +10406,22 @@ mod tests {
                     system_metrics_row(ui, SystemMetrics {
                         cpu_percent: Some(38), ram_percent: Some(90),
                         gpu_percent: Some(gpu_percent), gpu_temperature_c: Some(35),
-                        vram_percent: Some(10), gpu_watts: Some(29),
+                        vram_percent: Some(10), cpu_watts: Some(134), gpu_watts: Some(29),
                         ..Default::default()
                     }, Language::German);
                 },
             );
-            let positions = output.shapes.iter().filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() != "GPU" => Some((text.pos.x, text.visual_bounding_rect().right())),
-                _ => None,
-            }).collect::<Vec<_>>();
-            assert_eq!(positions.len(), 5);
+            let positions = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.pos.x, text.visual_bounding_rect().right()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(positions.len(), 4);
             if let Some(expected) = &expected {
                 for ((left, right), (expected_left, expected_right)) in positions.iter().zip(expected) {
                     assert!((left - expected_left).abs() < 0.1 && (right - expected_right).abs() < 0.1,
@@ -9999,7 +10448,7 @@ mod tests {
                     let right = system_metrics_row(ui, SystemMetrics {
                         cpu_percent: Some(38), ram_percent: Some(90),
                         gpu_percent: Some(18), gpu_temperature_c: Some(35),
-                        vram_percent: Some(10), gpu_watts: Some(29),
+                        vram_percent: Some(10), cpu_watts: Some(134), gpu_watts: Some(29),
                         ..Default::default()
                     }, Language::German);
                     edges = Some((cpu_left, right));
@@ -10007,18 +10456,30 @@ mod tests {
             },
         );
         let (left, right) = edges.unwrap();
-        assert!((left - (400.0 - right)).abs() < 1.0, "unequal outer margins: {left} vs {}", 400.0 - right);
-        let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() != "GPU" => Some(text),
-            _ => None,
-        }).collect::<Vec<_>>();
-        assert_eq!(texts.len(), 5);
+        assert!(
+            (left - (400.0 - right)).abs() < 1.0,
+            "unequal outer margins: {left} vs {}",
+            400.0 - right
+        );
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(texts.len(), 4);
         let gaps = texts.windows(2).map(|pair| {
             pair[1].pos.x - 17.0 - pair[0].visual_bounding_rect().right()
         }).collect::<Vec<_>>();
         let smallest = gaps.iter().copied().fold(f32::INFINITY, f32::min);
         let largest = gaps.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         assert!(largest - smallest < 1.0, "unequal gaps: {gaps:?}");
+    }
+
+    fn system_metric_badge_widths(ui: &egui::Ui, metrics: SystemMetrics) -> [f32; 4] {
+        metric_galleys(ui, &metric_badges(metrics), false, 11.0).map(|g| g.size().x + 18.0)
     }
 
     #[test]
@@ -10031,6 +10492,7 @@ mod tests {
             ram_percent: Some(100),
             cpu_temperature_c: Some(u8::MAX),
             gpu_temperature_c: Some(u8::MAX),
+            cpu_watts: Some(u16::MAX),
             gpu_watts: Some(u16::MAX),
             gpu_power_percent: Some(100),
         };
@@ -10039,22 +10501,22 @@ mod tests {
         let _ = context.run_ui(egui::RawInput::default(), |ui| {
             let unavailable_widths = system_metric_badge_widths(ui, SystemMetrics::default());
             let maximum_widths = system_metric_badge_widths(ui, maximum);
-            let text_width = |label: &str, value: Option<&str>, temperature: Option<u8>| {
-                ui.painter()
-                    .layout_no_wrap(
-                        system_metric_display_text(label, value, temperature),
-                        egui::FontId::proportional(11.0),
-                        egui::Color32::WHITE,
-                    )
-                    .size()
-                    .x
-            };
+            let text_width =
+                |label: &str, value: Option<&str>, temperature: Option<u8>, watts: Option<u16>| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            system_metric_display_text(label, value, temperature, watts),
+                            egui::FontId::proportional(11.0),
+                            egui::Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                };
             let maximum_text_widths = [
-                text_width("CPU", Some("100%"), Some(u8::MAX)) + 18.0,
-                text_width("RAM", Some("100%"), None) + 18.0,
-                text_width("GPU", Some("100%"), Some(u8::MAX)) + 18.0,
-                text_width("VRAM", Some("100%"), None) + 18.0,
-                text_width("", Some(&format!("{}W", u16::MAX)), None) + 18.0,
+                text_width("CPU", Some("100%"), Some(u8::MAX), Some(u16::MAX)) + 18.0,
+                text_width("", Some("100%"), None, None) + 18.0,
+                text_width("GPU", Some("100%"), Some(u8::MAX), Some(u16::MAX)) + 18.0,
+                text_width("", Some("100%"), None, None) + 18.0,
             ];
             assert!(
                 maximum_widths
@@ -10072,12 +10534,13 @@ mod tests {
 
     #[test]
     fn system_metric_item_widths_fit_narrow_rows_without_internal_gaps() {
-        let desired = [90.0, 60.0, 90.0, 60.0, 80.0];
+        let desired = [90.0, 60.0, 90.0, 60.0];
         let spacing = 10.0;
-        let narrow_available = 330.0;
+        let narrow_available = 300.0;
         let narrow = system_metric_item_widths(narrow_available, desired, spacing);
-        let narrow_total = narrow.iter().sum::<f32>() + spacing * 4.0;
+        let narrow_total = narrow.iter().sum::<f32>() + spacing * 3.0;
         let scale = narrow[0] / desired[0];
+        assert!(scale > 0.0 && scale < 1.0);
 
         assert!(narrow_total <= narrow_available + f32::EPSILON * narrow_available);
         for (actual, desired) in narrow.iter().zip(desired) {
@@ -10087,7 +10550,7 @@ mod tests {
         let wide_available = 500.0;
         let wide = system_metric_item_widths(wide_available, desired, spacing);
         assert_eq!(wide, desired);
-        assert!(wide.iter().sum::<f32>() + spacing * 4.0 < wide_available);
+        assert!(wide.iter().sum::<f32>() + spacing * 3.0 < wide_available);
     }
 
     #[test]
@@ -10100,6 +10563,7 @@ mod tests {
             vram_percent: Some(100),
             cpu_temperature_c: Some(u8::MAX),
             gpu_temperature_c: Some(u8::MAX),
+            cpu_watts: Some(u16::MAX),
             gpu_watts: Some(u16::MAX),
             gpu_power_percent: Some(100),
         };
@@ -10121,63 +10585,20 @@ mod tests {
                 badge_rects = Some(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = spacing;
-                        [
+                        let badges = metric_badges(metrics);
+                        let galleys = metric_galleys(ui, &badges, false, 11.0);
+                        let mut iter = badges.into_iter().zip(galleys);
+                        std::array::from_fn::<_, 4, _>(|i| {
+                            let (badge, galley) = iter.next().unwrap();
                             system_metric_badge(
                                 ui,
-                                item_widths[0],
-                                MetricIcon::Cpu,
-                                "CPU",
-                                Some("100%".into()),
-                                Some(u8::MAX),
-                                PASTEL_GREEN,
-                                Language::English,
-                                false,
-                            ),
-                            system_metric_badge(
-                                ui,
-                                item_widths[1],
-                                MetricIcon::Ram,
-                                "RAM",
-                                Some("100%".into()),
-                                None,
-                                PASTEL_GREEN,
-                                Language::English,
-                                false,
-                            ),
-                            system_metric_badge(
-                                ui,
-                                item_widths[2],
-                                MetricIcon::Gpu,
-                                "GPU",
-                                Some("100%".into()),
-                                Some(u8::MAX),
-                                PASTEL_GREEN,
-                                Language::English,
-                                false,
-                            ),
-                            system_metric_badge(
-                                ui,
-                                item_widths[3],
-                                MetricIcon::Vram,
-                                "VRAM",
-                                Some("100%".into()),
-                                None,
-                                PASTEL_GREEN,
-                                Language::English,
-                                false,
-                            ),
-                            system_metric_badge(
-                                ui,
-                                item_widths[4],
-                                MetricIcon::Power,
-                                "",
-                                Some(format!("{}W", u16::MAX)),
-                                None,
-                                PASTEL_GREEN,
+                                item_widths[i],
+                                badge,
                                 Language::English,
                                 true,
-                            ),
-                        ]
+                                galley,
+                            )
+                        })
                     })
                     .inner,
                 );
@@ -10189,13 +10610,11 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|clipped_shape| match &clipped_shape.shape {
-                egui::Shape::Text(text_shape) if text_shape.galley.text() != "GPU" => {
-                    Some((clipped_shape, text_shape))
-                }
+                egui::Shape::Text(text_shape) => Some((clipped_shape, text_shape)),
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(metric_text_shapes.len(), 5);
+        assert_eq!(metric_text_shapes.len(), 4);
 
         for (index, (clipped_shape, text_shape)) in metric_text_shapes.iter().enumerate() {
             let text_bounds = text_shape.visual_bounding_rect();
@@ -10221,7 +10640,7 @@ mod tests {
                 "metric text {index} was clipped: {text_bounds:?} vs {:?}",
                 clipped_shape.clip_rect
             );
-            if index < 4 {
+            if index < 3 {
                 let next_badge = badge_rects[index + 1].rect;
                 let icon_probe = egui::Rect::from_min_max(
                     egui::pos2(next_badge.left(), next_badge.center().y - 8.0),
@@ -10250,7 +10669,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_system_metrics_row_returns_rendered_power_text_right_edge() {
+    fn narrow_system_metrics_row_returns_rendered_vram_text_right_edge() {
         let context = egui::Context::default();
         let metrics = SystemMetrics {
             cpu_percent: Some(100),
@@ -10259,6 +10678,7 @@ mod tests {
             vram_percent: Some(100),
             cpu_temperature_c: Some(u8::MAX),
             gpu_temperature_c: Some(u8::MAX),
+            cpu_watts: Some(u16::MAX),
             gpu_watts: Some(u16::MAX),
             gpu_power_percent: Some(100),
         };
@@ -10277,22 +10697,20 @@ mod tests {
         );
 
         let reported_text_right = reported_text_right.expect("system metrics row was drawn");
-        let rendered_power_text = output
+        let rendered_vram_text = output
             .shapes
             .iter()
             .filter_map(|clipped_shape| match &clipped_shape.shape {
-                egui::Shape::Text(text_shape) if text_shape.galley.text() != "GPU" => {
-                    Some(text_shape)
-                }
+                egui::Shape::Text(text_shape) => Some(text_shape),
                 _ => None,
             })
             .last()
-            .expect("GPU power text was drawn");
-        let rendered_text_right = rendered_power_text.visual_bounding_rect().right();
+            .expect("VRAM text was drawn");
+        let rendered_text_right = rendered_vram_text.visual_bounding_rect().right();
 
         assert!(
             (reported_text_right - rendered_text_right).abs() < 0.01,
-            "media timeline endpoint must follow visible GPU power text: {reported_text_right} vs {rendered_text_right}"
+            "media timeline endpoint must follow visible VRAM text: {reported_text_right} vs {rendered_text_right}"
         );
     }
 
@@ -11222,6 +11640,110 @@ mod tests {
         assert_eq!(provider_palette_color(0), PROVIDER_PASTEL_PALETTE[0].color);
         assert_eq!(provider_palette_color(9), PROVIDER_PASTEL_PALETTE[9].color);
         assert_eq!(provider_palette_color(10), PROVIDER_PASTEL_PALETTE[0].color);
+    }
+
+    #[test]
+    fn kpi_panel_disrupted_channel_fits_fixed_width_and_height_in_both_languages() {
+        let available_agents = AgentSummary {
+            available: true,
+            total: 4,
+            working: 2,
+            idle: 1,
+            done: 1,
+            ..Default::default()
+        };
+        let unavailable_agents = AgentSummary::default();
+
+        for (language, expected_disrupted, expected_unreachable, expected_tooltip) in [
+            (
+                Language::German,
+                ["Status unbekannt · Kanal gestört", "Daten veraltet · Stopp verfügbar"],
+                "Herdr ist gerade nicht erreichbar",
+                "Es wird keine Zahl geschätzt.",
+            ),
+            (
+                Language::English,
+                ["Status unknown · channel disrupted", "Data stale · stop available"],
+                "Herdr is currently unreachable",
+                "No number will be guessed.",
+            ),
+        ] {
+            assert_eq!(kpi_channel_disrupted_tooltip(language), expected_tooltip);
+
+            let render = |status_available: bool, agents: &AgentSummary| {
+                let context = egui::Context::default();
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 200.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut panel_rect = egui::Rect::NOTHING;
+                let output = context.run_ui(input, |ui| {
+                    panel_rect = kpi_panel(
+                        ui,
+                        status_available,
+                        agents,
+                        FourthTileMode::ManagersOnly,
+                        language,
+                    )
+                    .rect;
+                });
+                let texts: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) => Some((
+                            text.galley.text().to_owned(),
+                            text.galley.rows.len(),
+                            text.visual_bounding_rect(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                (panel_rect, texts)
+            };
+
+            let (available_rect, _) = render(true, &available_agents);
+            let (unreachable_rect, unreachable_texts) = render(true, &unavailable_agents);
+            let (disrupted_rect, disrupted_texts) = render(false, &unavailable_agents);
+
+            // `kpi_panel` sets the inner width to `KPI_PANEL_WIDTH - 24.0` (12 pt
+            // `inner_margin` on each side), and `glassy_frame` adds a 1 pt stroke
+            // on both left and right edges, so the outer frame width is `KPI_PANEL_WIDTH + 2.0`.
+            let expected_outer_width = KPI_PANEL_WIDTH + 2.0;
+            for rect in [available_rect, unreachable_rect, disrupted_rect] {
+                assert!(
+                    (rect.width() - expected_outer_width).abs() < 0.5,
+                    "KPI card outer width drifted for {language:?}: {rect:?} (expected {expected_outer_width})"
+                );
+            }
+            assert!(
+                (disrupted_rect.width() - available_rect.width()).abs() < 0.01,
+                "Disrupted KPI card width differed from normal KPI card for {language:?}: disrupted={disrupted_rect:?}, available={available_rect:?}"
+            );
+            assert!(
+                disrupted_rect.height() <= available_rect.height() + 0.5,
+                "Disrupted KPI card grew taller than normal KPI card for {language:?}: disrupted={disrupted_rect:?}, available={available_rect:?}"
+            );
+
+            assert_eq!(
+                unreachable_texts.first().map(|t| t.0.as_str()),
+                Some(expected_unreachable),
+                "Unreachable Herdr copy must stay distinct for {language:?}"
+            );
+            let disrupted_lines: Vec<&str> =
+                disrupted_texts.iter().map(|t| t.0.as_str()).collect();
+            assert_eq!(disrupted_lines, expected_disrupted);
+            for (text, rows, bounds) in &disrupted_texts {
+                assert_eq!(*rows, 1, "Disrupted KPI line wrapped unexpectedly: {text:?}");
+                assert!(
+                    bounds.right() <= disrupted_rect.right() + 0.01,
+                    "Disrupted KPI line overflowed card width: {text:?} {bounds:?} vs {disrupted_rect:?}"
+                );
+            }
+        }
     }
 }
 

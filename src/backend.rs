@@ -221,6 +221,21 @@ fn spawn_watcher() -> Result<()> {
     Ok(())
 }
 
+pub fn poll_quotas(show_qwen: bool) -> Result<crate::status_channel::QuotaReply> {
+    use crate::status_channel::QuotaReply;
+
+    if STATUS_CLOSING.load(std::sync::atomic::Ordering::Acquire) {
+        bail!("Statuskanal wird beendet");
+    }
+    let Some(transport) = STATUS_TRANSPORT.get() else {
+        return Ok(QuotaReply::Waiting);
+    };
+    let Ok(mut channel) = transport.try_lock() else {
+        return Ok(QuotaReply::Waiting);
+    };
+    channel.poll_quotas(show_qwen)
+}
+
 pub fn status() -> Result<WatchStatus> {
     if STATUS_CLOSING.load(std::sync::atomic::Ordering::Acquire) {
         bail!("Statuskanal wird beendet");

@@ -2444,6 +2444,8 @@ pub struct QuotaSnapshot {
     pub has_throttle: bool,
     #[allow(dead_code)]
     pub last_updated: Option<Instant>,
+    #[cfg(any(windows, test))]
+    channel_sample: Option<(u64, u64)>,
 }
 
 impl Default for QuotaSnapshot {
@@ -2491,6 +2493,8 @@ impl QuotaSnapshot {
             providers,
             has_throttle,
             last_updated: Some(Instant::now()),
+            #[cfg(any(windows, test))]
+            channel_sample: None,
         }
     }
 
@@ -3454,128 +3458,204 @@ pub fn update_snapshot_with_qwen_json(snapshot: &mut QuotaSnapshot, json_str: &s
     snapshot.last_updated = Some(Instant::now());
 }
 
-#[cfg(windows)]
-pub fn fetch_live_snapshot(current: &QuotaSnapshot, show_qwen: bool) -> QuotaSnapshot {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
+fn apply_channel_quotas_payload(
+    snapshot: &mut QuotaSnapshot,
+    session: u64,
+    payload: &serde_json::Value,
+    show_qwen: bool,
+) -> bool {
+    if payload["pending"] == true {
+        return true;
+    }
+    if let Some(generation) = payload["quota_generation"]
+        .as_u64()
+        .filter(|&value| value > 0)
+        && snapshot.channel_sample != Some((session, generation))
+        && let Some(providers) = payload["providers"].as_object()
+    {
+        let read = |key: &str| providers.get(key).and_then(|value| value.as_str());
+        apply_provider_samples(snapshot, show_qwen, read);
+        snapshot.channel_sample = Some((session, generation));
+    }
+    false
+}
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut updated = current.clone();
-
-    let distro = crate::configuration::load().distro;
-
-    // 1. Fetch AGY accounts. The fetcher owns the llm-account contract and
-    // falls back to `agy -p /usage` itself when no account store exists.
-    let agy_json = Command::new("wsl.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .arg("-d")
-        .arg(&distro)
-        .arg("--exec")
-        .arg("python3")
-        .arg("-c")
-        .arg(include_str!("../tools/fetch_agy_quota.py"))
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success());
-    update_snapshot_with_agy_json(
-        &mut updated,
-        agy_json
-            .as_ref()
-            .map(|output| output.stdout.as_slice())
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .unwrap_or("null"),
-    );
-
-    // 2. Fetch GLM
-    let mut glm_cmd = Command::new("wsl.exe");
-    glm_cmd
-        .creation_flags(CREATE_NO_WINDOW)
-        .arg("-d")
-        .arg(&distro)
-        .arg("--exec")
-        .arg("/home/simon/projects/herdr-night-watch/tools/fetch_glm.sh")
-        .stdin(std::process::Stdio::null());
-
-    if let Ok(output) = glm_cmd.output() {
-        if output.status.success() {
-            let json = String::from_utf8_lossy(&output.stdout);
-            update_snapshot_with_glm_json(&mut updated, &json);
+fn apply_provider_samples<'a>(
+    snapshot: &mut QuotaSnapshot,
+    show_qwen: bool,
+    read: impl Fn(&str) -> Option<&'a str>,
+) {
+    if let Some(agy) = read("agy") {
+        update_snapshot_with_agy_json(snapshot, agy);
+    }
+    if let Some(glm) = read("glm") {
+        update_snapshot_with_glm_json(snapshot, glm);
+    }
+    apply_codex_fetch_output(snapshot, read("codex"));
+    apply_claude_fetch_output(snapshot, read("claude"));
+    if show_qwen {
+        if let Some(qwen) = read("qwen") {
+            update_snapshot_with_qwen_json(snapshot, qwen);
+        } else {
+            let last_updated = snapshot.last_updated;
+            update_snapshot_with_qwen_json(snapshot, "null");
+            snapshot.last_updated = last_updated;
         }
     }
+}
 
-    let mut codex_cmd = Command::new("wsl.exe");
-    codex_cmd
-        .creation_flags(CREATE_NO_WINDOW)
-        .arg("-d")
-        .arg(&distro)
-        .arg("--exec")
-        .arg("python3")
-        .arg("-c")
-        .arg(include_str!("../tools/fetch_codex_quota.py"))
-        .stdin(std::process::Stdio::null());
-    let codex_json = codex_cmd
-        .output()
-        .ok()
-        .filter(|output| output.status.success());
-    apply_codex_fetch_output(
-        &mut updated,
-        codex_json
-            .as_ref()
-            .map(|output| output.stdout.as_slice())
-            .and_then(|bytes| std::str::from_utf8(bytes).ok()),
-    );
+#[cfg(windows)]
+pub fn fetch_live_snapshot(current: &QuotaSnapshot, show_qwen: bool) -> QuotaSnapshot {
+    use crate::status_channel::QuotaReply;
+    use std::time::Duration;
 
-    let claude_json = Command::new("wsl.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .arg("-d")
-        .arg(&distro)
-        .arg("--exec")
-        .arg("python3")
-        .arg("-c")
-        .arg(include_str!("../tools/fetch_claude_quota.py"))
-        .arg("--read")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success());
-    apply_claude_fetch_output(
-        &mut updated,
-        claude_json
-            .as_ref()
-            .map(|output| output.stdout.as_slice())
-            .and_then(|bytes| std::str::from_utf8(bytes).ok()),
-    );
+    let mut updated = current.clone();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match crate::backend::poll_quotas(show_qwen) {
+            Ok(QuotaReply::Waiting) => {}
+            Ok(QuotaReply::Sample { session, payload }) => {
+                if !apply_channel_quotas_payload(&mut updated, session, &payload, show_qwen) {
+                    break;
+                }
+            }
+            Ok(QuotaReply::Unsupported) => {
+                fetch_legacy_quota_samples(&mut updated, show_qwen);
+                return updated;
+            }
+            Err(_) => break,
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        // The channel mutex is released before waiting for the sampler.
+        std::thread::sleep(remaining.min(Duration::from_millis(150)));
+    }
+    apply_codex_fetch_output(&mut updated, None);
+    apply_claude_fetch_output(&mut updated, None);
+    updated
+}
 
-    // The inference key cannot query the QwenCloud billing gateway, so the
-    // fetcher uses console cookies and fails closed (no data, no card churn)
-    // when they are missing. Hidden providers skip the network entirely.
-    let qwen_json = if show_qwen {
-        Command::new("wsl.exe")
+#[cfg(windows)]
+fn fetch_legacy_quota_samples(snapshot: &mut QuotaSnapshot, show_qwen: bool) {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let distro = crate::configuration::load().distro;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let run = |args: &[&str], timeout: Duration| {
+        let budget = deadline
+            .saturating_duration_since(Instant::now())
+            .min(timeout);
+        if budget.is_zero() {
+            return None;
+        }
+        let mut command = Command::new("wsl.exe");
+        command
             .creation_flags(CREATE_NO_WINDOW)
-            .arg("-d")
-            .arg(&distro)
-            .arg("--exec")
-            .arg("python3")
-            .arg("-c")
-            .arg(include_str!("../tools/fetch_qwen_quota.py"))
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
+            .args(["-d", &distro, "--exec"])
+            .args(args);
+        run_legacy_quota_command(&mut command, budget)
+    };
+
+    let codex = run(
+        &[
+            "python3",
+            "-c",
+            include_str!("../tools/fetch_codex_quota.py"),
+        ],
+        Duration::from_secs(12),
+    );
+    let claude = run(
+        &[
+            "python3",
+            "-c",
+            include_str!("../tools/fetch_claude_quota.py"),
+            "--read",
+        ],
+        Duration::from_secs(10),
+    );
+    let agy = run(
+        &["python3", "-c", include_str!("../tools/fetch_agy_quota.py")],
+        Duration::from_secs(10),
+    );
+    let glm = run(
+        &["/home/simon/projects/herdr-night-watch/tools/fetch_glm.sh"],
+        Duration::from_secs(5),
+    );
+    let qwen = if show_qwen {
+        run(
+            &[
+                "python3",
+                "-c",
+                include_str!("../tools/fetch_qwen_quota.py"),
+            ],
+            Duration::from_secs(5),
+        )
     } else {
         None
     };
-    update_snapshot_with_qwen_json(
-        &mut updated,
-        qwen_json
-            .as_ref()
-            .map(|output| output.stdout.as_slice())
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .unwrap_or("null"),
-    );
+    apply_provider_samples(snapshot, show_qwen, |key| match key {
+        "codex" => codex.as_deref(),
+        "claude" => claude.as_deref(),
+        "agy" => agy.as_deref(),
+        "glm" => glm.as_deref(),
+        "qwen" => qwen.as_deref(),
+        _ => None,
+    });
+}
 
-    updated
+#[cfg(windows)]
+fn run_legacy_quota_command(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    const MAX_STDOUT: u64 = 64 * 1024;
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take().expect("piped quota stdout");
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout
+            .take(MAX_STDOUT + 1)
+            .read_to_end(&mut bytes)
+            .ok()
+            .filter(|&size| size as u64 <= MAX_STDOUT)
+            .and_then(|_| String::from_utf8(bytes).ok());
+        let _ = sender.send(result);
+    });
+    let stdout = receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+        .flatten();
+    if stdout.is_some() {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return stdout.filter(|_| status.success()),
+                Ok(None) if Instant::now() < deadline => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(Duration::from_millis(20)));
+                }
+                _ => break,
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 #[cfg(not(windows))]
@@ -6776,5 +6856,96 @@ mod track56_pool_pacing_tests {
         assert_eq!(reach.runway_days, 0.0);
         assert!(!reach.covered);
         assert_eq!(reach.tone(), PoolTone::Critical);
+    }
+
+    #[test]
+    fn pending_channel_sample_preserves_observations_and_freshness() {
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let payload = serde_json::json!({
+            "pending": true, "quota_generation": 0, "providers": {}
+        });
+        let initial_timestamp = snapshot.last_updated;
+        assert!(apply_channel_quotas_payload(
+            &mut snapshot,
+            1,
+            &payload,
+            false
+        ));
+        assert_eq!(snapshot.last_updated, initial_timestamp);
+        assert_eq!(snapshot.channel_sample, None);
+        for provider in [ProviderId::Codex, ProviderId::Claude] {
+            let card = snapshot.get(provider).unwrap();
+            assert_eq!(card.five_hour_percent, None);
+            assert_eq!(card.week_percent, None);
+        }
+        update_snapshot_with_claude_json(
+            &mut snapshot,
+            r#"{"five_hour":{"used_percentage":37,"resets_at":4102444800}}"#,
+        );
+        let updated_at = snapshot.last_updated;
+        assert!(apply_channel_quotas_payload(
+            &mut snapshot,
+            1,
+            &payload,
+            false
+        ));
+        assert_eq!(snapshot.last_updated, updated_at);
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().five_hour_percent,
+            Some(63)
+        );
+    }
+
+    #[test]
+    fn channel_sample_uses_fetcher_values_and_deduplicates_within_session() {
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let mut payload = serde_json::json!({
+            "pending": false,
+            "quota_generation": 1,
+            "providers": {
+                "codex": r#"{"week":{"remaining_percent":28,"consumed_percent":72,"reset_epoch":4102444800,"source":"app_server"}}"#,
+                "claude": r#"{"week":{"used_percentage":6,"resets_at":4102444800}}"#
+            }
+        });
+        assert!(!apply_channel_quotas_payload(
+            &mut snapshot,
+            1,
+            &payload,
+            false
+        ));
+        assert_eq!(
+            snapshot.get(ProviderId::Codex).unwrap().week_percent,
+            Some(28)
+        );
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().week_percent,
+            Some(94)
+        );
+
+        let updated_at = snapshot.last_updated;
+        payload["providers"]["claude"] =
+            r#"{"week":{"used_percentage":17,"resets_at":4102444800}}"#.into();
+        assert!(!apply_channel_quotas_payload(
+            &mut snapshot,
+            1,
+            &payload,
+            false
+        ));
+        assert_eq!(snapshot.last_updated, updated_at);
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().week_percent,
+            Some(94)
+        );
+
+        assert!(!apply_channel_quotas_payload(
+            &mut snapshot,
+            2,
+            &payload,
+            false
+        ));
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().week_percent,
+            Some(83)
+        );
     }
 }
