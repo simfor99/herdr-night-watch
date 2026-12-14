@@ -121,6 +121,7 @@ impl Channel {
             match session.frames.try_recv() {
                 Ok(Ok(response)) if session.accept_quota(&response) => {}
                 Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.close();
                     bail!("Ungültige Kontingentantwort");
                 }
                 Err(mpsc::TryRecvError::Empty) => return Ok(QuotaReply::Waiting),
@@ -869,6 +870,54 @@ print(json.dumps({{'version':1,'closed':True}}),flush=True)
         assert!(c.request("a".into(), helper(VALID)).is_err());
         assert!(c.session.is_none());
     }
+    #[test]
+    fn quota_poll_eof_recovers_after_unverified_cleanup() {
+        let mut channel = channel();
+        let body = format!("if r['op']=='quotas': sys.exit(1)\n {VALID}");
+        channel.request("a".into(), helper(&body)).unwrap();
+        let generation = channel.session.as_ref().unwrap().generation;
+        assert!(matches!(
+            channel.poll_quotas(true).unwrap(),
+            QuotaReply::Waiting
+        ));
+        assert!(channel.session.as_ref().unwrap().quota_id.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match channel.poll_quotas(true) {
+                Err(_) => break,
+                Ok(QuotaReply::Waiting) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                reply => panic!("expected quota EOF, got {reply:?}"),
+            }
+        }
+        assert!(channel.session.is_none());
+        assert!(channel.input.lock().unwrap().writer.is_none());
+        assert!(channel.cleanup_failed);
+        assert!(channel.cleanup_retry_at > Instant::now());
+        assert!(channel.request("a".into(), helper(VALID)).is_err());
+        assert!(channel.session.is_none());
+
+        channel.cleanup_retry_at = Instant::now();
+        let healthy = "print(json.dumps({'version':1,'id':r['id'],'sequence':r['id'],'generated_unix_ms':1,r['op']:{'pid':os.getpid()}}),flush=True)";
+        let status = channel.request("a".into(), helper(healthy)).unwrap();
+        assert!(!channel.cleanup_failed);
+        assert!(matches!(
+            channel.poll_quotas(true).unwrap(),
+            QuotaReply::Waiting
+        ));
+        assert_eq!(
+            channel.request("a".into(), helper(healthy)).unwrap(),
+            status
+        );
+        let QuotaReply::Sample { session, payload } = channel.poll_quotas(true).unwrap() else {
+            panic!("expected a quota sample after recovery");
+        };
+        assert!(session > generation);
+        assert_eq!(payload["pid"], status["pid"]);
+    }
+
     #[test]
     fn repeated_errors_back_off_but_never_stop_permanently() {
         let mut c = channel();

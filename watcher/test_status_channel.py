@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import call, patch
@@ -19,6 +20,112 @@ BOOT_TICKS = '134362026865000000'
 
 
 class StatusChannelTests(unittest.TestCase):
+    def test_disabling_qwen_before_popen_skips_the_fetcher(self):
+        reached_path_check = threading.Event()
+        continue_to_spawn = threading.Event()
+
+        def is_file(path):
+            if path.name != 'fetch_qwen_quota.py':
+                return False
+            reached_path_check.set()
+            return continue_to_spawn.wait(timeout=3)
+
+        refresher = channel.QuotaRefresher(tools_dir=Path('/unused'))
+        with (
+            patch.object(channel, '_resolve_fetcher_script', side_effect=lambda folder, name: folder / name),
+            patch.object(channel.Path, 'is_file', autospec=True, side_effect=is_file),
+            patch.object(channel.subprocess, 'Popen', side_effect=OSError) as popen,
+        ):
+            try:
+                try:
+                    refresher.snapshot(show_qwen=True)
+                    self.assertTrue(reached_path_check.wait(timeout=3))
+                    refresher.snapshot(show_qwen=False)
+                finally:
+                    continue_to_spawn.set()
+                # Let the current generation finish before shutdown can suppress a spawn.
+                deadline = time.monotonic() + 3
+                while refresher.snapshot(show_qwen=False)['pending']:
+                    if time.monotonic() >= deadline:
+                        self.fail('quota generation did not finish')
+                    time.sleep(0.01)
+                popen.assert_not_called()
+            finally:
+                refresher.stop()
+
+    def test_cleanup_failure_is_terminal_before_other_provider_finishes(self):
+        other_running = threading.Event()
+        release_other = threading.Event()
+        failure = channel.CleanupFailed('unconfirmed group cleanup')
+
+        def fetch(argv, timeout_s, stop_event, start):
+            if Path(argv[-1]).name == 'fetch_agy_quota.py':
+                other_running.set()
+                release_other.wait(timeout=5)
+            elif Path(argv[0]).name == 'fetch_glm.sh':
+                if not other_running.wait(timeout=3):
+                    raise AssertionError('other provider did not start')
+                raise failure
+
+        refresher = channel.QuotaRefresher(tools_dir=Path('/unused'))
+        with patch.object(channel, '_run_quota_fetcher', side_effect=fetch):
+            try:
+                refresher.snapshot(show_qwen=False)
+                self.assertTrue(refresher._stop.wait(timeout=3))
+                self.assertTrue(refresher._thread.is_alive())
+                with self.assertRaises(channel.CleanupFailed) as caught:
+                    refresher.snapshot(show_qwen=False)
+                self.assertIs(caught.exception, failure)
+            finally:
+                release_other.set()
+                with self.assertRaises(channel.CleanupFailed):
+                    refresher.stop()
+
+    def test_cleanup_failure_after_successful_generation_closes_transport(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / 'fetch_agy_quota.py').write_text("print('prior generation')\n")
+            child = self.start(
+                "    return {'failed': arm_failure()}",
+                f"""
+os.environ['HERDR_NIGHT_WATCH_TOOLS'] = {folder!r}
+refresher = channel.QuotaRefresher()
+channel.QuotaRefresher = lambda: refresher
+fail_cleanup = False
+reap_group = channel._reap_quota_group
+def reap_then_fail(child):
+    reap_group(child)
+    if fail_cleanup:
+        raise channel.CleanupFailed('unconfirmed group cleanup')
+channel._reap_quota_group = reap_then_fail
+def arm_failure():
+    global fail_cleanup
+    fail_cleanup = True
+    refresher._wake.set()
+    return refresher._stop.wait(timeout=3)
+""",
+            )
+            deadline = time.monotonic() + 3
+            request_id = 1
+            while True:
+                child.stdin.write((json.dumps({'version': 1, 'op': 'quotas', 'id': request_id}) + '\n').encode())
+                child.stdin.flush()
+                quotas = self.response(child)['quotas']
+                if not quotas['pending']:
+                    break
+                self.assertLess(time.monotonic(), deadline)
+                request_id += 1
+                time.sleep(0.01)
+            self.assertEqual(quotas['quota_generation'], 1)
+            self.assertEqual(quotas['providers']['agy'], 'prior generation\n')
+            self.request(child, request_id + 1)
+            self.assertTrue(self.response(child)['status']['failed'])
+            child.stdin.write(b'{"version":1,"id":1000,"op":"quotas"}\n')
+            child.stdin.flush()
+            self.assertTrue(select.select([child.stdout], [], [], 4)[0], 'status helper did not close')
+            self.assertEqual(child.stdout.readline(), b'')
+            self.assertNotEqual(child.wait(timeout=4), 0)
+            self.assertIn(b'CleanupFailed: unconfirmed group cleanup', child.stderr.read())
+
     def test_group_scan_only_reads_stat_for_candidate_members(self):
         with (
             patch.object(channel.os, 'listdir', return_value=['self', '10', '11', '12', '13', '14']),

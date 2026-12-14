@@ -1,6 +1,7 @@
 """Bounded, versioned status-only pipe server; never starts a night run."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import concurrent.futures
 import contextlib
 import json
@@ -188,6 +189,7 @@ def _run_quota_fetcher(
     arguments: list[str],
     timeout_s: float,
     stop_event: threading.Event,
+    start: Callable[..., subprocess.Popen | None] | None = None,
 ) -> str | None:
     if stop_event.is_set():
         return None
@@ -196,7 +198,7 @@ def _run_quota_fetcher(
         return None
     wrapper = "import os,signal,sys;signal.pthread_sigmask(signal.SIG_SETMASK,[]);os.execvp(sys.argv[1],sys.argv[1:])"
     try:
-        child = subprocess.Popen(
+        child = (start or subprocess.Popen)(
             [sys.executable, "-c", wrapper, *arguments],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -204,6 +206,8 @@ def _run_quota_fetcher(
             start_new_session=True,
         )
     except OSError:
+        return None
+    if child is None:
         return None
 
     try:
@@ -265,6 +269,8 @@ class QuotaRefresher:
     def snapshot(self, *, show_qwen: bool) -> dict:
         now = time.monotonic()
         with self._lock:
+            if self._cleanup_error is not None:
+                raise self._cleanup_error
             self._last_request_monotonic = now
             qwen_newly_enabled = show_qwen and not self._show_qwen
             self._show_qwen = show_qwen
@@ -288,26 +294,46 @@ class QuotaRefresher:
                 "providers": dict(self._providers) if self._providers is not None else {},
             }
 
+    def raise_if_failed(self) -> None:
+        with self._lock:
+            if self._cleanup_error is not None:
+                raise self._cleanup_error
+
+    def _start_qwen(self, arguments: list[str], **options) -> subprocess.Popen | None:
+        # Serialize the actual spawn with changes acknowledged by snapshot().
+        with self._lock:
+            if not self._show_qwen or self._stop.is_set():
+                return None
+            return subprocess.Popen(arguments, **options)
+
+    def _fetch(self, name: str, argv: list[str], timeout_s: float) -> str | None:
+        try:
+            return _run_quota_fetcher(
+                argv, timeout_s, self._stop, self._start_qwen if name == "qwen" else None,
+            )
+        except CleanupFailed as error:
+            # Publish from the failing worker even if another fetcher is still running.
+            with self._lock:
+                if self._cleanup_error is None:
+                    self._cleanup_error = error
+                self._stop.set()
+                self._in_flight = False
+                self._providers = None
+                self._fetched_unix_ms = None
+            return None
+
     def _run_once(self, show_qwen: bool) -> dict[str, str | None]:
         tools_dir = self._tools_dir if self._tools_dir is not None else _quota_tools_dir()
         specs = _quota_fetcher_specs(tools_dir, show_qwen)
         results: dict[str, str | None] = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs)) as pool:
             futures = {
-                pool.submit(
-                    _run_quota_fetcher,
-                    argv,
-                    timeout_s,
-                    self._stop,
-                ): name
+                pool.submit(self._fetch, name, argv, timeout_s): name
                 for name, argv, timeout_s in specs
             }
             for future, name in futures.items():
                 try:
                     results[name] = future.result()
-                except CleanupFailed as error:
-                    self._cleanup_error = error
-                    self._stop.set()
                 except Exception:  # noqa: BLE001
                     results[name] = None
         return results
@@ -328,9 +354,9 @@ class QuotaRefresher:
                 self._wake.clear()
                 continue
             results = self._run_once(show_qwen)
-            if self._stop.is_set():
-                break
             with self._lock:
+                if self._stop.is_set():
+                    break
                 self._providers = results
                 self._generation += 1
                 self._fetched_unix_ms = int(time.time() * 1000)
@@ -339,15 +365,15 @@ class QuotaRefresher:
             self._wake.clear()
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._lock:
+            self._stop.set()
         self._wake.set()
         thread = self._thread
         if thread is not None:
             thread.join(timeout=2)
             if thread.is_alive():
                 raise CleanupFailed("Quota worker shutdown not confirmed")
-        if self._cleanup_error is not None:
-            raise self._cleanup_error
+        self.raise_if_failed()
 
 
 def _alarm(_signum, _frame):
@@ -415,6 +441,7 @@ def serve(watcher) -> int:
     try:
         while True:
             raw = incoming.get()
+            quota_refresher.raise_if_failed()
             request_id = None
             try:
                 request = json.loads(raw)
