@@ -3461,7 +3461,7 @@ pub fn update_snapshot_with_qwen_json(snapshot: &mut QuotaSnapshot, json_str: &s
 /// The fixed quota queries the tray ran before the status channel existed.
 /// Each variant starts exactly one embedded script. A channel response can
 /// only select from this list; it never brings a command of its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum LegacyQuota {
     Codex,
     Claude,
@@ -3471,7 +3471,7 @@ enum LegacyQuota {
 }
 
 impl LegacyQuota {
-    /// Startup order of the queries from the time before the status channel.
+    /// Allowlist of embedded queries.
     const ALL: [LegacyQuota; 5] = [
         LegacyQuota::Codex,
         LegacyQuota::Claude,
@@ -3633,54 +3633,58 @@ fn apply_legacy_quota_output(
     }
 }
 
-/// Runs the given embedded queries in their fixed order until the total
-/// budget is spent, then feeds every answer into the measurements. A hidden
-/// Qwen is checked again directly before the start and never runs.
+/// Runs each requested visible provider once, with its own cap and the same
+/// absolute refresh deadline. Only the refresh worker applies the answers.
 #[cfg(any(windows, test))]
 fn run_legacy_quota_samples(
     snapshot: &mut QuotaSnapshot,
     quotas: &[LegacyQuota],
-    show_qwen: impl Fn() -> bool,
+    show_qwen: impl Fn() -> bool + Sync,
     deadline: Instant,
-    now: impl Fn() -> Instant,
-    mut run: impl FnMut(LegacyQuota, Instant) -> Option<String>,
+    now: impl Fn() -> Instant + Sync,
+    run: impl Fn(LegacyQuota, Instant) -> Option<String> + Sync,
 ) {
-    let mut answers = Vec::new();
-    for (index, &quota) in quotas.iter().enumerate() {
-        let qwen_visible = show_qwen();
-        if !legacy_quota_visible(quota, qwen_visible) {
-            continue;
-        }
-
-        let started = now();
-        let mut remaining = deadline.saturating_duration_since(started);
-        if remaining.is_zero() {
-            break;
-        }
-
-        let mut limits: Vec<_> = quotas[index..]
-            .iter()
-            .copied()
-            .filter(|&pending| legacy_quota_visible(pending, qwen_visible))
-            .map(|pending| legacy_quota_command(pending).1)
-            .collect();
-        limits.sort_unstable();
-        let limit = legacy_quota_command(quota).1;
-        let mut budget = limit;
-        // Reserve the smaller limits first, then split the rest equally.
-        for (index, cap) in limits.iter().enumerate() {
-            let share = remaining / (limits.len() - index) as u32;
-            if *cap >= share {
-                budget = limit.min(share);
-                break;
-            }
-            remaining -= *cap;
-        }
-
-        if !budget.is_zero() {
-            answers.push((quota, run(quota, started + budget)));
-        }
+    if now() >= deadline {
+        return;
     }
+    let answers = std::thread::scope(|scope| {
+        let mut queries = Vec::new();
+        // The fixed allowlist also bounds concurrency and deduplicates input.
+        for quota in LegacyQuota::ALL {
+            if !quotas.contains(&quota) || !legacy_quota_visible(quota, show_qwen()) {
+                continue;
+            }
+
+            let (now, show_qwen, run) = (&now, &show_qwen, &run);
+            let query = move || {
+                let started = now();
+                if started >= deadline || !legacy_quota_visible(quota, show_qwen()) {
+                    return None;
+                }
+                let query_deadline = deadline.min(started + legacy_quota_command(quota).1);
+                Some(run(quota, query_deadline))
+            };
+            // An OS thread start failure is a failed sample for this provider.
+            queries.push((
+                quota,
+                std::thread::Builder::new().spawn_scoped(scope, query),
+            ));
+        }
+
+        let mut answers = Vec::with_capacity(queries.len());
+        for (quota, worker) in queries {
+            let answer = match worker {
+                Ok(worker) => match worker.join() {
+                    Ok(Some(answer)) => answer,
+                    Ok(None) => continue,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                },
+                Err(_) => None,
+            };
+            answers.push((quota, answer));
+        }
+        answers
+    });
     for (quota, answer) in answers {
         apply_legacy_quota_output(snapshot, quota, answer.as_deref());
     }
@@ -3796,10 +3800,16 @@ fn fetch_legacy_quota_samples(
         deadline,
         Instant::now,
         |quota, query_deadline| {
+            let remaining = query_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            // Bound the Linux process group even if its Windows launcher is killed.
+            let timeout = format!("{:.9}s", remaining.as_secs_f64());
             let mut command = Command::new("wsl.exe");
             command
                 .creation_flags(CREATE_NO_WINDOW)
-                .args(["-d", &distro, "--exec"])
+                .args(["-d", &distro, "--exec", "timeout", "-s", "KILL", &timeout])
                 .args(legacy_quota_command(quota).0);
             if quota == LegacyQuota::Qwen && !crate::backend::quota_show_qwen() {
                 return None;
@@ -3815,10 +3825,24 @@ fn run_legacy_quota_command(
     deadline: Instant,
 ) -> Option<String> {
     use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
     use std::process::Stdio;
     use std::time::Duration;
+    use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
 
-    const MAX_STDOUT: u64 = 64 * 1024;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            pipe: std::os::windows::io::RawHandle,
+            buffer: *mut u8,
+            buffer_size: u32,
+            bytes_read: *mut u32,
+            bytes_available: *mut u32,
+            bytes_left: *mut u32,
+        ) -> i32;
+    }
+
+    const MAX_STDOUT: usize = 64 * 1024;
     if Instant::now() >= deadline {
         return None;
     }
@@ -3828,37 +3852,59 @@ fn run_legacy_quota_command(
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let stdout = child.stdout.take().expect("piped quota stdout");
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
+
+    let result = (|| {
+        let mut stdout = child.stdout.take()?;
         let mut bytes = Vec::new();
-        let result = stdout
-            .take(MAX_STDOUT + 1)
-            .read_to_end(&mut bytes)
-            .ok()
-            .filter(|&size| size as u64 <= MAX_STDOUT)
-            .and_then(|_| String::from_utf8(bytes).ok());
-        let _ = sender.send(result);
-    });
-    let stdout = receiver
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()
-        .flatten();
-    if stdout.is_some() {
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return stdout.filter(|_| status.success()),
-                Ok(None) if Instant::now() < deadline => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        let mut buffer = [0; 4096];
+        let mut eof = false;
+        while Instant::now() < deadline {
+            if !eof {
+                let mut available = 0;
+                // The handle stays open and this worker is its only reader.
+                // Read only buffered bytes so descendants cannot block cleanup.
+                let ok = unsafe {
+                    PeekNamedPipe(
+                        stdout.as_raw_handle(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut available,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    eof = std::io::Error::last_os_error().raw_os_error()
+                        == Some(ERROR_BROKEN_PIPE as i32);
+                    if !eof {
+                        return None;
+                    }
+                } else if available > 0 {
+                    if available as usize > MAX_STDOUT - bytes.len() {
+                        return None;
+                    }
+                    let count = (available as usize).min(buffer.len());
+                    stdout.read_exact(&mut buffer[..count]).ok()?;
+                    bytes.extend_from_slice(&buffer[..count]);
+                    continue;
                 }
-                _ => break,
             }
+
+            if eof && let Some(status) = child.try_wait().ok()? {
+                return (status.success() && Instant::now() < deadline)
+                    .then(|| String::from_utf8(bytes).ok())
+                    .flatten();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
         }
+        None
+    })();
+    if result.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    None
+    result
 }
 
 #[cfg(not(windows))]
@@ -7153,11 +7199,12 @@ mod track56_pool_pacing_tests {
         session: u64,
         payload: &serde_json::Value,
         show_qwen: bool,
-        answer: impl Fn(LegacyQuota) -> Option<String>,
+        answer: impl Fn(LegacyQuota) -> Option<String> + Sync,
         started: &mut Vec<LegacyQuota>,
     ) -> ChannelQuotaSample {
         let sample = apply_channel_quotas_payload(snapshot, session, payload, show_qwen);
         if let ChannelQuotaSample::Measured(unserved) = &sample {
+            let calls = std::sync::Mutex::new(Vec::new());
             run_legacy_quota_samples(
                 snapshot,
                 unserved,
@@ -7165,10 +7212,13 @@ mod track56_pool_pacing_tests {
                 Instant::now() + std::time::Duration::from_secs(30),
                 Instant::now,
                 |quota, _| {
-                    started.push(quota);
+                    calls.lock().unwrap().push(quota);
                     answer(quota)
                 },
             );
+            let mut calls = calls.into_inner().unwrap();
+            calls.sort_unstable();
+            started.extend(calls);
         }
         sample
     }
@@ -7412,8 +7462,7 @@ mod track56_pool_pacing_tests {
         assert_eq!(started, [LegacyQuota::Codex]);
         assert_eq!(snapshot.get(ProviderId::Qwen).unwrap().week_percent, None);
 
-        // Auch direkt vorgegeben startet Qwen nicht, solange er verborgen ist.
-        started.clear();
+        let calls = std::sync::Mutex::new(Vec::new());
         run_legacy_quota_samples(
             &mut snapshot,
             &[LegacyQuota::Qwen, LegacyQuota::Codex],
@@ -7421,14 +7470,23 @@ mod track56_pool_pacing_tests {
             Instant::now() + std::time::Duration::from_secs(30),
             Instant::now,
             |quota, _| {
-                started.push(quota);
-                Some(match quota {
-                    LegacyQuota::Codex => CODEX_CHANNEL_JSON.to_string(),
-                    other => panic!("eingebettete Abfrage für {other:?} trotz verborgenem Qwen"),
-                })
+                calls.lock().unwrap().push(quota);
+                Some(CODEX_CHANNEL_JSON.to_string())
             },
         );
-        assert_eq!(started, [LegacyQuota::Codex]);
+        assert_eq!(calls.into_inner().unwrap(), [LegacyQuota::Codex]);
+
+        // Qwen becomes hidden after selection, before its worker starts it.
+        let visibility_checks = std::sync::atomic::AtomicUsize::new(0);
+        run_legacy_quota_samples(
+            &mut snapshot,
+            &[LegacyQuota::Qwen],
+            || visibility_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0,
+            Instant::now() + std::time::Duration::from_secs(30),
+            Instant::now,
+            |quota, _| panic!("embedded query for hidden {quota:?}"),
+        );
+        assert_eq!(visibility_checks.into_inner(), 2);
 
         // Eingeblendet: Qwen fehlt als Skript und kommt aus der eingebetteten Abfrage.
         payload["quota_generation"] = 4.into();
@@ -7600,23 +7658,26 @@ mod track56_pool_pacing_tests {
     }
 
     #[test]
-    fn without_any_fetcher_script_all_embedded_queries_run_in_fixed_order() {
-        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    fn without_any_fetcher_script_each_visible_provider_runs_once() {
+        let started = Instant::now();
+        let deadline = started + std::time::Duration::from_secs(30);
         let mut snapshot = QuotaSnapshot::measured_baseline();
+        let mut requested = LegacyQuota::ALL.to_vec();
+        requested.extend(LegacyQuota::ALL);
         for show_qwen in [true, false] {
-            let expected: Vec<LegacyQuota> = LegacyQuota::ALL
+            let expected: Vec<_> = LegacyQuota::ALL
                 .into_iter()
                 .filter(|quota| legacy_quota_visible(*quota, show_qwen))
                 .collect();
-            let mut order = Vec::new();
+            let calls = std::sync::Mutex::new(Vec::new());
             run_legacy_quota_samples(
                 &mut snapshot,
-                &LegacyQuota::ALL,
+                &requested,
                 || show_qwen,
                 deadline,
-                Instant::now,
+                || started,
                 |quota, _| {
-                    order.push(quota);
+                    calls.lock().unwrap().push(quota);
                     Some(match quota {
                         LegacyQuota::Codex => CODEX_CHANNEL_JSON.to_string(),
                         LegacyQuota::Claude => CLAUDE_CHANNEL_JSON.to_string(),
@@ -7624,49 +7685,61 @@ mod track56_pool_pacing_tests {
                     })
                 },
             );
-            assert_eq!(order, expected);
+            let mut calls = calls.into_inner().unwrap();
+            calls.sort_unstable();
+            assert_eq!(calls, expected);
         }
     }
 
     #[test]
-    fn embedded_queries_share_one_total_budget() {
+    fn embedded_queries_have_independent_caps_and_one_absolute_deadline() {
         use std::time::Duration;
 
-        let quotas = [LegacyQuota::Codex, LegacyQuota::Glm];
         let mut snapshot = QuotaSnapshot::measured_baseline();
         let started = Instant::now();
         let budgets = |deadline, snapshot: &mut QuotaSnapshot| {
-            let mut budgets = Vec::new();
+            let budgets = std::sync::Mutex::new(Vec::new());
             run_legacy_quota_samples(
                 snapshot,
-                &quotas,
+                &LegacyQuota::ALL,
                 || true,
                 deadline,
                 || started,
-                |_, deadline| {
-                    budgets.push(deadline.duration_since(started));
+                |quota, deadline| {
+                    budgets
+                        .lock()
+                        .unwrap()
+                        .push((quota, deadline.duration_since(started)));
                     None
                 },
             );
+            let mut budgets = budgets.into_inner().unwrap();
+            budgets.sort_unstable();
             budgets
         };
 
         assert_eq!(
-            budgets(started + Duration::from_secs(60), &mut snapshot),
-            [Duration::from_secs(18), Duration::from_secs(12)]
+            budgets(started + Duration::from_secs(30), &mut snapshot),
+            [
+                (LegacyQuota::Codex, Duration::from_secs(18)),
+                (LegacyQuota::Claude, Duration::from_secs(15)),
+                (LegacyQuota::Agy, Duration::from_secs(30)),
+                (LegacyQuota::Glm, Duration::from_secs(12)),
+                (LegacyQuota::Qwen, Duration::from_secs(20)),
+            ]
         );
-        // Codex returns immediately, so GLM can use the unused share.
+        let remaining = Duration::from_secs(2);
         assert_eq!(
-            budgets(started + Duration::from_secs(2), &mut snapshot),
-            [Duration::from_secs(1), Duration::from_secs(2)]
+            budgets(started + remaining, &mut snapshot),
+            LegacyQuota::ALL.map(|quota| (quota, remaining))
         );
         assert!(budgets(started, &mut snapshot).is_empty());
         assert!(budgets(started - Duration::from_secs(5), &mut snapshot).is_empty());
     }
 
     #[test]
-    fn partial_installation_reserves_time_for_qwen_when_earlier_queries_time_out() {
-        use std::cell::Cell;
+    fn partial_installation_accepts_qwen_after_nine_seconds_with_three_slow_queries() {
+        use std::sync::{Condvar, Mutex};
         use std::time::Duration;
 
         let payload = serde_json::json!({
@@ -7683,40 +7756,43 @@ mod track56_pool_pacing_tests {
 
         let started = Instant::now();
         let deadline = started + Duration::from_secs(30);
-        let clock = Cell::new(started + Duration::from_secs(1));
-        let mut calls = Vec::new();
+        let fallback_start = started + Duration::from_secs(1);
+        let calls = Mutex::new(Vec::new());
+        let all_running = Condvar::new();
         run_legacy_quota_samples(
             &mut snapshot,
             &unserved,
             || true,
             deadline,
-            || clock.get(),
+            || fallback_start,
             |quota, query_deadline| {
-                calls.push((quota, query_deadline.duration_since(clock.get())));
-                if quota == LegacyQuota::Qwen {
-                    assert_eq!(query_deadline, deadline);
-                    let response_at = clock.get() + Duration::from_secs(6);
-                    clock.set(response_at.min(query_deadline));
-                    return (response_at <= query_deadline).then(|| {
-                        r#"{"month":{"remaining_percent":70,"reset_epoch":4102444800,"cycle_days":30}}"#
-                            .to_string()
-                    });
-                }
-                clock.set(query_deadline);
-                None
+                let mut calls = calls.lock().unwrap();
+                calls.push((quota, query_deadline.duration_since(fallback_start)));
+                all_running.notify_all();
+                // All four calls must be in flight before any may complete.
+                let (calls, _) = all_running
+                    .wait_timeout_while(calls, Duration::from_secs(5), |calls| calls.len() < 4)
+                    .unwrap();
+                assert_eq!(calls.len(), 4);
+                let response_at = fallback_start + Duration::from_secs(9);
+                (quota == LegacyQuota::Qwen && response_at <= query_deadline).then(|| {
+                    r#"{"month":{"remaining_percent":70,"reset_epoch":4102444800,"cycle_days":30}}"#
+                        .to_string()
+                })
             },
         );
 
+        let mut calls = calls.into_inner().unwrap();
+        calls.sort_unstable();
         assert_eq!(
             calls,
             [
-                (LegacyQuota::Codex, Duration::from_millis(7250)),
-                (LegacyQuota::Claude, Duration::from_millis(7250)),
-                (LegacyQuota::Agy, Duration::from_millis(7250)),
-                (LegacyQuota::Qwen, Duration::from_millis(7250)),
+                (LegacyQuota::Codex, Duration::from_secs(18)),
+                (LegacyQuota::Claude, Duration::from_secs(15)),
+                (LegacyQuota::Agy, Duration::from_secs(29)),
+                (LegacyQuota::Qwen, Duration::from_secs(20)),
             ]
         );
-        assert_eq!(clock.get(), deadline - Duration::from_millis(1250));
         assert_eq!(
             snapshot.get(ProviderId::Qwen).unwrap().week_percent,
             Some(70)
