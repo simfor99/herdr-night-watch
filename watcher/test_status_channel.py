@@ -192,10 +192,13 @@ raise SystemExit(channel.serve(watcher))
         child.stdin.flush()
 
     def response(self, child, timeout=4):
+        return json.loads(self.response_line(child, timeout))
+
+    def response_line(self, child, timeout=4):
         self.assertTrue(select.select([child.stdout],[],[],timeout)[0], 'response deadline')
         line = child.stdout.readline()
         self.assertTrue(line, 'channel closed without a final frame')
-        return json.loads(line)
+        return line
 
     def test_reuse_and_log_isolation_and_boot_marker(self):
         child=self.start("    print('maintenance log')\n    return {'pid':os.getpid(),'boot':watcher._STATUS_WINDOWS_BOOT_ID}")
@@ -307,6 +310,84 @@ raise SystemExit(channel.serve(watcher))
             child.stdin.close()
             self.assertTrue(self.response(child)['closed'])
             child.wait(timeout=3)
+
+    def test_oversized_quota_frames_keep_other_providers_and_channel(self):
+        fetchers = {
+            'agy': 'fetch_agy_quota.py',
+            'glm': 'fetch_glm.sh',
+            'codex': 'fetch_codex_quota.py',
+            'claude': 'fetch_claude_quota.py',
+            'qwen': 'fetch_qwen_quota.py',
+        }
+        for qwen_size, omitted in ((61 * 1024, {'agy', 'glm'}), (8, {'agy'})):
+            with self.subTest(qwen_size=qwen_size), tempfile.TemporaryDirectory() as folder:
+                # AGY is smaller in raw UTF-8 than GLM but larger once JSON-encoded.
+                data = {
+                    'agy': 'é' * (60 * 1024 // 2),
+                    'glm': '\\' * (61 * 1024 // 2),
+                    'codex': 'x' * (61 * 1024),
+                    'claude': 'y' * (61 * 1024),
+                    'qwen': 'z' * qwen_size,
+                }
+                outputs = {
+                    name: json.dumps({'data': value}, ensure_ascii=False) + '\n'
+                    for name, value in data.items()
+                }
+                for name, filename in fetchers.items():
+                    payload = outputs[name].encode('utf-8')
+                    self.assertLessEqual(len(payload), 64 * 1024)
+                    script = Path(folder) / filename
+                    script.write_text(
+                        f'#!{sys.executable}\nimport sys\nsys.stdout.buffer.write({payload!r})\n',
+                        encoding='utf-8',
+                    )
+                    script.chmod(0o755)
+                child = self.start(
+                    "    return {'ok': True}",
+                    f"os.environ['HERDR_NIGHT_WATCH_TOOLS'] = {folder!r}",
+                )
+                deadline = time.monotonic() + 5.0
+                request_id = 0
+                while True:
+                    request_id += 1
+                    child.stdin.write((json.dumps({
+                        'version': 1, 'op': 'quotas', 'id': request_id, 'show_qwen': True,
+                    }) + '\n').encode())
+                    child.stdin.flush()
+                    line = self.response_line(child)
+                    self.assertTrue(line.endswith(b'\n'))
+                    self.assertLessEqual(len(line), 256 * 1024)
+                    reply = json.loads(line)
+                    self.assertEqual(reply['id'], request_id)
+                    quotas = reply['quotas']
+                    if not quotas['pending']:
+                        break
+                    self.assertLess(time.monotonic(), deadline, 'quota generation did not finish')
+                    time.sleep(0.02)
+                self.assertEqual(quotas['providers'], {
+                    name: None if name in omitted else value for name, value in outputs.items()
+                })
+                self.request(child, request_id + 1)
+                status = self.response(child)
+                self.assertEqual(status['status'], {'ok': True})
+                self.assertEqual(status['sequence'], reply['sequence'] + 1)
+
+    def test_quota_frame_exact_limit_and_deterministic_tie_preserve_cache(self):
+        providers = {'z': 'é\\', 'a': 'é\\', 'small': 'x'}
+        response = {'version': 1, 'id': 42, 'quotas': {'providers': providers}}
+        original = json.dumps(response, separators=(',', ':')) + '\n'
+        with patch.object(channel, 'MAX_FRAME', len(original.encode('utf-8'))):
+            self.assertEqual(channel._response_frame(response), original)
+        # The JSON body alone fits, but including the newline takes it over.
+        with patch.object(channel, 'MAX_FRAME', len(original.encode('utf-8')) - 1):
+            fitted = channel._response_frame(response)
+            self.assertTrue(fitted.endswith('\n'))
+            self.assertLessEqual(len(fitted.encode('utf-8')), channel.MAX_FRAME)
+            self.assertEqual(json.loads(fitted)['quotas']['providers'], {
+                'z': 'é\\', 'a': None, 'small': 'x',
+            })
+        self.assertEqual(providers, {'z': 'é\\', 'a': 'é\\', 'small': 'x'})
+        self.assertEqual(channel._response_frame(response), original)
 
     def test_eof_cleans_in_flight_quota_fetcher(self):
         with tempfile.TemporaryDirectory() as folder:

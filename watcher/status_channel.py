@@ -399,6 +399,33 @@ def request_budget(watcher):
         watcher._STATUS_DEADLINE = previous
 
 
+def _response_frame(response: dict) -> str:
+    frame = json.dumps(response, separators=(",", ":")) + "\n"
+    frame_size = len(frame.encode("utf-8"))
+    if frame_size <= MAX_FRAME:
+        return frame
+
+    quotas = response.get("quotas")
+    if quotas is not None:
+        providers = quotas["providers"].copy()
+        # Use the same JSON encoding as the frame. Only the value bytes change.
+        savings = {
+            name: len(json.dumps(value).encode("utf-8")) - len(b"null")
+            for name, value in providers.items() if value is not None
+        }
+        for name in sorted(savings, key=lambda name: (-savings[name], name)):
+            if savings[name] <= 0:
+                break
+            providers[name] = None
+            frame_size -= savings[name]
+            if frame_size <= MAX_FRAME:
+                fitted = {**response, "quotas": {**quotas, "providers": providers}}
+                return json.dumps(fitted, separators=(",", ":")) + "\n"
+
+    return json.dumps({"version": VERSION, "id": response["id"],
+                       "error": "Status response exceeds frame limit"}) + "\n"
+
+
 def serve(watcher) -> int:
     """One request at a time, with immediate EOF cancellation even during work."""
     ticks = int(os.environ["HERDR_STATUS_WINDOWS_BOOT_TICKS"])
@@ -480,11 +507,7 @@ def serve(watcher) -> int:
             except Exception as error:
                 response = {"version": VERSION, "id": request_id,
                             "error": f"{type(error).__name__}: {error}"}
-            frame = json.dumps(response, separators=(",", ":"))
-            if len(frame.encode()) > MAX_FRAME:
-                frame = json.dumps({"version": VERSION, "id": request_id,
-                                    "error": "Status response exceeds frame limit"})
-            transport.write(frame + "\n")
+            transport.write(_response_frame(response))
             transport.flush()
     except (ChannelClosed, BrokenPipeError):
         return 0
