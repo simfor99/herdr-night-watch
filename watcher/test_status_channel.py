@@ -248,6 +248,35 @@ raise SystemExit(channel.serve(watcher))
         except BrokenPipeError:pass
         self.assertTrue(self.response(child)['closed']);child.wait(timeout=3)
 
+    def test_close_reported_during_reader_start_still_confirms(self):
+        # Deliver the reader's cancellation signal before start() returns.
+        setup = '''
+import threading
+real_start = threading.Thread.start
+def start_and_wait_for_cancellation(self):
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        real_start(self)
+        self.join(timeout=3)
+        assert not self.is_alive(), "reader did not exit"
+        assert signal.SIGTERM in signal.sigpending(), "reader did not signal cancellation"
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+threading.Thread.start = start_and_wait_for_cancellation
+'''
+        for reason, frame in (
+            ('EOF after a valid request', b'{"version":1,"id":1,"op":"status"}\n'),
+            ('oversized frame', b'x' * (channel.MAX_FRAME + 1)),
+        ):
+            with self.subTest(reason=reason):
+                child = self.start("    raise AssertionError('unexpected status request')", setup)
+                child.stdin.write(frame)
+                child.stdin.close()
+                self.assertEqual(self.response_line(child, timeout=6), b'{"version": 1, "closed": true}\n')
+                self.assertEqual(child.wait(timeout=3), 0)
+                self.assertEqual(child.stdout.read(), b'')
+                self.assertEqual(child.stderr.read(), b'')
+
     def test_quotas_op_is_non_blocking_and_delivers_provider_payloads(self):
         with tempfile.TemporaryDirectory() as folder:
             tools_dir = Path(folder) / 'tools'
@@ -367,6 +396,8 @@ raise SystemExit(channel.serve(watcher))
                 self.assertEqual(quotas['providers'], {
                     name: None if name in omitted else value for name, value in outputs.items()
                 })
+                # Oversized answers come from present scripts and stay off the list.
+                self.assertNotIn('missing_fetchers', quotas)
                 self.request(child, request_id + 1)
                 status = self.response(child)
                 self.assertEqual(status['status'], {'ok': True})
@@ -532,6 +563,114 @@ quota_worker = patch.object(channel.QuotaRefresher, '_loop').start()
                     self.assertLess(time.monotonic(), deadline, 'quota generation did not finish')
                     time.sleep(0.01)
                 self.assertIsNone(quotas['providers']['qwen' if show_qwen else 'agy'])
+                # A present but failing script is never reported as missing.
+                self.assertEqual(quotas['missing_fetchers'], ['agy', 'glm', 'codex', 'claude'])
+
+    def quotas_settled(self, child, show_qwen, request_id, settled, timeout=4):
+        deadline = time.monotonic() + timeout
+        while True:
+            request_id += 1
+            child.stdin.write((json.dumps({
+                'version': 1, 'id': request_id, 'op': 'quotas', 'show_qwen': show_qwen,
+            }) + '\n').encode())
+            child.stdin.flush()
+            quotas = self.response(child)['quotas']
+            if not quotas['pending'] and settled(quotas):
+                return quotas, request_id
+            self.assertLess(time.monotonic(), deadline, 'quota generation did not finish')
+            time.sleep(0.01)
+
+    def test_partial_installation_lists_only_absent_fetchers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agy = 'print(' + repr(json.dumps({'accounts': []})) + ')\n'
+            qwen = 'print(' + repr(json.dumps({'month': {'remaining_percent': 80}})) + ')\n'
+            (Path(folder) / 'fetch_agy_quota.py').write_text(agy, encoding='utf-8')
+            # Present scripts that fail or hang keep their provider off the list.
+            (Path(folder) / 'fetch_codex_quota.py').write_text('raise SystemExit(1)\n', encoding='utf-8')
+            (Path(folder) / 'fetch_claude_quota.py').write_text('import time; time.sleep(60)\n', encoding='utf-8')
+            (Path(folder) / 'fetch_qwen_quota.py').write_text(qwen, encoding='utf-8')
+            child = self.start(
+                "    return {}",
+                f"os.environ['HERDR_NIGHT_WATCH_TOOLS'] = {folder!r}\n"
+                "channel.QUOTA_FETCHER_TIMEOUTS['claude'] = 0.5",
+            )
+            child.stdin.write((json.dumps({
+                'version': 1, 'id': 1, 'op': 'quotas', 'show_qwen': False,
+            }) + '\n').encode())
+            child.stdin.flush()
+            # A pending generation carries no list; it belongs to measured generations.
+            self.assertNotIn('missing_fetchers', self.response(child, timeout=2)['quotas'])
+            quotas, request_id = self.quotas_settled(child, False, 1, lambda quotas: True)
+            self.assertEqual(quotas['providers'], {
+                'agy': json.dumps({'accounts': []}) + '\n', 'glm': None, 'codex': None, 'claude': None,
+            })
+            self.assertEqual(quotas['missing_fetchers'], ['glm'])
+
+            # The same generation answers identical on every poll.
+            again, request_id = self.quotas_settled(child, False, request_id, lambda quotas: True)
+            self.assertEqual(again, quotas)
+
+            # Qwen is served once it is shown; the list does not change.
+            shown, _ = self.quotas_settled(
+                child, True, request_id, lambda quotas: 'qwen' in quotas['providers'])
+            self.assertEqual(shown['providers']['qwen'], json.dumps({'month': {'remaining_percent': 80}}) + '\n')
+            self.assertEqual(shown['missing_fetchers'], ['glm'])
+            self.request(child, request_id + 100)
+            self.assertEqual(self.response(child)['status'], {})
+            child.stdin.close()
+            self.assertTrue(self.response(child)['closed'])
+            child.wait(timeout=4)
+
+    def test_hidden_qwen_is_missing_only_once_shown(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / 'fetch_agy_quota.py').write_text('raise SystemExit(1)\n', encoding='utf-8')
+            child = self.start(
+                "    return {}",
+                f"os.environ['HERDR_NIGHT_WATCH_TOOLS'] = {folder!r}",
+            )
+            hidden, request_id = self.quotas_settled(child, False, 0, lambda quotas: True)
+            self.assertEqual(hidden['missing_fetchers'], ['glm', 'codex', 'claude'])
+            self.assertNotIn('qwen', hidden['providers'])
+            shown, _ = self.quotas_settled(
+                child, True, request_id, lambda quotas: 'qwen' in quotas['providers'])
+            self.assertIsNone(shown['providers']['qwen'])
+            self.assertEqual(shown['missing_fetchers'], ['glm', 'codex', 'claude', 'qwen'])
+
+    def test_full_installation_omits_missing_fetchers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ('fetch_agy_quota.py', 'fetch_glm.sh', 'fetch_codex_quota.py',
+                         'fetch_claude_quota.py', 'fetch_qwen_quota.py'):
+                script = Path(folder) / name
+                script.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+                script.chmod(0o755)
+            child = self.start(
+                "    return {}",
+                f"os.environ['HERDR_NIGHT_WATCH_TOOLS'] = {folder!r}",
+            )
+            quotas, _ = self.quotas_settled(child, True, 0, lambda quotas: True)
+            self.assertEqual(quotas['providers'], {
+                'agy': None, 'glm': None, 'codex': None, 'claude': None, 'qwen': None,
+            })
+            self.assertNotIn('missing_fetchers', quotas)
+        self.assertEqual(
+            channel._missing_quota_fetchers(
+                channel._quota_fetcher_specs(DIRECTORY.parent / 'tools', show_qwen=True)),
+            [],
+        )
+
+    def test_frame_limit_keeps_missing_fetchers_field(self):
+        providers = {'codex': 'x' * 600, 'claude': 'y' * 300}
+        quotas = {'pending': False, 'quota_generation': 3, 'providers': providers,
+                  'missing_fetchers': ['codex', 'claude']}
+        response = {'version': 1, 'id': 7, 'quotas': quotas}
+        full = channel._response_frame(response)
+        with patch.object(channel, 'MAX_FRAME', len(full.encode('utf-8')) - 400):
+            line = channel._response_frame(response)
+        self.assertLessEqual(len(line.encode('utf-8')), channel.MAX_FRAME)
+        fitted = json.loads(line)
+        self.assertEqual(fitted['quotas']['missing_fetchers'], ['codex', 'claude'])
+        self.assertEqual(fitted['quotas']['providers'], {'codex': None, 'claude': 'y' * 300})
+        self.assertEqual(channel._response_frame(response), full)
 
     def test_installed_fetcher_next_to_helper(self):
         with tempfile.TemporaryDirectory() as folder:

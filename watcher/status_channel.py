@@ -130,6 +130,15 @@ def _quota_fetcher_path(arguments: list[str]) -> Path:
     return Path(arguments[1] if arguments[0] == sys.executable and len(arguments) > 1 else arguments[0])
 
 
+def _missing_quota_fetchers(specs: list[tuple[str, list[str], float]]) -> list[str]:
+    """Providers whose fetcher script file is absent, in fetcher order.
+
+    Only a missing file counts. A failing fetcher, oversized output and a hidden
+    Qwen are absent from this list; the caller requests only a shown Qwen.
+    """
+    return [name for name, argv, _ in specs if not _quota_fetcher_path(argv).is_file()]
+
+
 def _group_has_live_members(group_id: int) -> bool:
     for entry in os.listdir("/proc"):
         if not entry.isdecimal():
@@ -266,6 +275,7 @@ class QuotaRefresher:
         self._generation = 0
         self._fetched_unix_ms: int | None = None
         self._providers: dict[str, str | None] | None = None
+        self._missing_fetchers: list[str] = []
         self._in_flight = False
         self._cleanup_error: CleanupFailed | None = None
 
@@ -289,13 +299,17 @@ class QuotaRefresher:
                 >= self._refresh_interval * 1000.0
             ):
                 self._wake.set()
-            return {
+            measured: dict = {
                 "pending": self._providers is None,
                 "in_flight": self._in_flight,
                 "quota_generation": self._generation,
                 "fetched_unix_ms": self._fetched_unix_ms,
                 "providers": dict(self._providers) if self._providers is not None else {},
             }
+            if self._providers is not None and self._missing_fetchers:
+                # Optional field of a measured generation only.
+                measured["missing_fetchers"] = list(self._missing_fetchers)
+            return measured
 
     def raise_if_failed(self) -> None:
         with self._lock:
@@ -322,10 +336,13 @@ class QuotaRefresher:
                 self._stop.set()
                 self._in_flight = False
                 self._providers = None
+                self._missing_fetchers = []
                 self._fetched_unix_ms = None
             return None
 
-    def _run_once(self, show_qwen: bool) -> dict[str, str | None]:
+    def _run_once(
+        self, show_qwen: bool
+    ) -> tuple[dict[str, str | None], list[str]]:
         tools_dir = self._tools_dir if self._tools_dir is not None else _quota_tools_dir()
         specs = _quota_fetcher_specs(tools_dir, show_qwen)
         results: dict[str, str | None] = {}
@@ -339,7 +356,7 @@ class QuotaRefresher:
                     results[name] = future.result()
                 except Exception:  # noqa: BLE001
                     results[name] = None
-        return results
+        return results, _missing_quota_fetchers(specs)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -356,11 +373,12 @@ class QuotaRefresher:
                 self._wake.wait(timeout=1.0)
                 self._wake.clear()
                 continue
-            results = self._run_once(show_qwen)
+            results, missing = self._run_once(show_qwen)
             with self._lock:
                 if self._stop.is_set():
                     break
                 self._providers = results
+                self._missing_fetchers = missing
                 self._generation += 1
                 self._fetched_unix_ms = int(time.time() * 1000)
                 self._in_flight = False
@@ -465,11 +483,12 @@ def serve(watcher) -> int:
             cancel()
 
     thread = threading.Thread(target=reader, daemon=True)
-    thread.start()
     quota_refresher = QuotaRefresher()
     quotas_supported = None
     sequence = 0
     try:
+        # The reader may already report a closed stdin while start() waits for it.
+        thread.start()
         while True:
             raw = incoming.get()
             quota_refresher.raise_if_failed()
