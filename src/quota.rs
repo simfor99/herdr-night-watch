@@ -3603,16 +3603,6 @@ fn legacy_quota_command(quota: LegacyQuota) -> (&'static [&'static str], std::ti
     }
 }
 
-/// Budget of one query: the shorter of its own limit and the shared total
-/// budget. An exhausted total budget starts no further query.
-#[cfg(any(windows, test))]
-fn legacy_quota_budget(quota: LegacyQuota, deadline: Instant) -> std::time::Duration {
-    let (_, limit) = legacy_quota_command(quota);
-    deadline
-        .saturating_duration_since(Instant::now())
-        .min(limit)
-}
-
 /// Feeds one embedded query answer into the measurements. A failed query
 /// (`None`) keeps the last values of AGY and GLM, lets Codex and Claude run
 /// through their expiry handling and clears Qwen without a new timestamp,
@@ -3651,19 +3641,47 @@ fn apply_legacy_quota_output(
 fn run_legacy_quota_samples(
     snapshot: &mut QuotaSnapshot,
     quotas: &[LegacyQuota],
-    show_qwen: bool,
+    show_qwen: impl Fn() -> bool,
     deadline: Instant,
-    mut run: impl FnMut(LegacyQuota, std::time::Duration) -> Option<String>,
+    now: impl Fn() -> Instant,
+    mut run: impl FnMut(LegacyQuota, Instant) -> Option<String>,
 ) {
-    let answers: Vec<(LegacyQuota, Option<String>)> = quotas
-        .iter()
-        .copied()
-        .filter(|quota| legacy_quota_visible(*quota, show_qwen))
-        .filter_map(|quota| {
-            let budget = legacy_quota_budget(quota, deadline);
-            (!budget.is_zero()).then(|| (quota, run(quota, budget)))
-        })
-        .collect();
+    let mut answers = Vec::new();
+    for (index, &quota) in quotas.iter().enumerate() {
+        let qwen_visible = show_qwen();
+        if !legacy_quota_visible(quota, qwen_visible) {
+            continue;
+        }
+
+        let started = now();
+        let mut remaining = deadline.saturating_duration_since(started);
+        if remaining.is_zero() {
+            break;
+        }
+
+        let mut limits: Vec<_> = quotas[index..]
+            .iter()
+            .copied()
+            .filter(|&pending| legacy_quota_visible(pending, qwen_visible))
+            .map(|pending| legacy_quota_command(pending).1)
+            .collect();
+        limits.sort_unstable();
+        let limit = legacy_quota_command(quota).1;
+        let mut budget = limit;
+        // Reserve the smaller limits first, then split the rest equally.
+        for (index, cap) in limits.iter().enumerate() {
+            let share = remaining / (limits.len() - index) as u32;
+            if *cap >= share {
+                budget = limit.min(share);
+                break;
+            }
+            remaining -= *cap;
+        }
+
+        if !budget.is_zero() {
+            answers.push((quota, run(quota, started + budget)));
+        }
+    }
     for (quota, answer) in answers {
         apply_legacy_quota_output(snapshot, quota, answer.as_deref());
     }
@@ -3721,13 +3739,12 @@ pub fn fetch_live_snapshot(current: &QuotaSnapshot) -> QuotaSnapshot {
                 }
             }
             Ok(QuotaReply::Unsupported) => {
-                // Without any fetcher script the channel serves nothing; the
-                // embedded queries keep their own full budget as before.
+                // Without any fetcher script the channel serves nothing.
                 fetch_legacy_quota_samples(
                     &mut updated,
                     &LegacyQuota::ALL,
                     crate::backend::quota_show_qwen(),
-                    Instant::now() + TOTAL_BUDGET,
+                    started + TOTAL_BUDGET,
                 );
                 return updated;
             }
@@ -3773,30 +3790,39 @@ fn fetch_legacy_quota_samples(
         return;
     }
     let distro = crate::configuration::load().distro;
-    run_legacy_quota_samples(snapshot, quotas, show_qwen, deadline, |quota, budget| {
-        let mut command = Command::new("wsl.exe");
-        command
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-d", &distro, "--exec"])
-            .args(legacy_quota_command(quota).0);
-        if quota == LegacyQuota::Qwen && !crate::backend::quota_show_qwen() {
-            return None;
-        }
-        run_legacy_quota_command(&mut command, budget)
-    });
+    run_legacy_quota_samples(
+        snapshot,
+        quotas,
+        || show_qwen && crate::backend::quota_show_qwen(),
+        deadline,
+        Instant::now,
+        |quota, query_deadline| {
+            let mut command = Command::new("wsl.exe");
+            command
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-d", &distro, "--exec"])
+                .args(legacy_quota_command(quota).0);
+            if quota == LegacyQuota::Qwen && !crate::backend::quota_show_qwen() {
+                return None;
+            }
+            run_legacy_quota_command(&mut command, query_deadline)
+        },
+    );
 }
 
 #[cfg(windows)]
 fn run_legacy_quota_command(
     command: &mut std::process::Command,
-    timeout: std::time::Duration,
+    deadline: Instant,
 ) -> Option<String> {
     use std::io::Read;
     use std::process::Stdio;
     use std::time::Duration;
 
     const MAX_STDOUT: u64 = 64 * 1024;
-    let deadline = Instant::now() + timeout;
+    if Instant::now() >= deadline {
+        return None;
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -7135,8 +7161,9 @@ mod track56_pool_pacing_tests {
             run_legacy_quota_samples(
                 snapshot,
                 unserved,
-                show_qwen,
+                || show_qwen,
                 Instant::now() + std::time::Duration::from_secs(30),
+                Instant::now,
                 |quota, _| {
                     started.push(quota);
                     answer(quota)
@@ -7390,8 +7417,9 @@ mod track56_pool_pacing_tests {
         run_legacy_quota_samples(
             &mut snapshot,
             &[LegacyQuota::Qwen, LegacyQuota::Codex],
-            false,
+            || false,
             Instant::now() + std::time::Duration::from_secs(30),
+            Instant::now,
             |quota, _| {
                 started.push(quota);
                 Some(match quota {
@@ -7519,8 +7547,9 @@ mod track56_pool_pacing_tests {
             run_legacy_quota_samples(
                 &mut snapshot,
                 &LegacyQuota::ALL,
-                show_qwen,
+                || show_qwen,
                 deadline,
+                Instant::now,
                 |quota, _| {
                     order.push(quota);
                     Some(match quota {
@@ -7536,39 +7565,97 @@ mod track56_pool_pacing_tests {
 
     #[test]
     fn embedded_queries_share_one_total_budget() {
+        use std::time::Duration;
+
         let quotas = [LegacyQuota::Codex, LegacyQuota::Glm];
         let mut snapshot = QuotaSnapshot::measured_baseline();
-        let budgets = |deadline: Instant, snapshot: &mut QuotaSnapshot| {
+        let started = Instant::now();
+        let budgets = |deadline, snapshot: &mut QuotaSnapshot| {
             let mut budgets = Vec::new();
-            run_legacy_quota_samples(snapshot, &quotas, true, deadline, |_, budget| {
-                budgets.push(budget);
-                None
-            });
+            run_legacy_quota_samples(
+                snapshot,
+                &quotas,
+                || true,
+                deadline,
+                || started,
+                |_, deadline| {
+                    budgets.push(deadline.duration_since(started));
+                    None
+                },
+            );
             budgets
         };
 
-        // Reichlich Gesamtbudget: jede Abfrage behält ihre eigene Grenze.
-        let generous = Instant::now() + std::time::Duration::from_secs(60);
         assert_eq!(
-            budgets(generous, &mut snapshot),
-            [
-                std::time::Duration::from_secs(12),
-                std::time::Duration::from_secs(5)
-            ]
+            budgets(started + Duration::from_secs(60), &mut snapshot),
+            [Duration::from_secs(12), Duration::from_secs(5)]
+        );
+        // Codex returns immediately, so GLM can use the unused share.
+        assert_eq!(
+            budgets(started + Duration::from_secs(2), &mut snapshot),
+            [Duration::from_secs(1), Duration::from_secs(2)]
+        );
+        assert!(budgets(started, &mut snapshot).is_empty());
+        assert!(budgets(started - Duration::from_secs(5), &mut snapshot).is_empty());
+    }
+
+    #[test]
+    fn partial_installation_reserves_time_for_qwen_when_earlier_queries_time_out() {
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        let payload = serde_json::json!({
+            "quota_generation": 1,
+            "providers": {"glm": "{}"},
+            "missing_fetchers": ["codex", "claude", "agy", "qwen"]
+        });
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let ChannelQuotaSample::Measured(unserved) =
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, true)
+        else {
+            panic!("expected missing embedded queries");
+        };
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(30);
+        let clock = Cell::new(started + Duration::from_secs(1));
+        let mut calls = Vec::new();
+        run_legacy_quota_samples(
+            &mut snapshot,
+            &unserved,
+            || true,
+            deadline,
+            || clock.get(),
+            |quota, query_deadline| {
+                calls.push((quota, query_deadline.duration_since(clock.get())));
+                clock.set(query_deadline);
+                match quota {
+                    LegacyQuota::Qwen => Some(
+                        r#"{"month":{"remaining_percent":70,"reset_epoch":4102444800,"cycle_days":30}}"#
+                            .to_string(),
+                    ),
+                    _ => None,
+                }
+            },
         );
 
-        // Knappes Gesamtbudget: keine Abfrage erhält mehr als den Rest.
-        let tight = Instant::now() + std::time::Duration::from_secs(2);
-        let tight_budgets = budgets(tight, &mut snapshot);
-        assert_eq!(tight_budgets.len(), 2);
-        assert!(tight_budgets[0] <= std::time::Duration::from_secs(2));
-        assert!(tight_budgets[0] > std::time::Duration::from_secs(1));
-        assert!(tight_budgets[1] <= tight_budgets[0]);
-
-        // Abgelaufenes Gesamtbudget: kein Start mehr.
-        let expired = Instant::now()
-            .checked_sub(std::time::Duration::from_secs(5))
-            .expect("Instant fünf Sekunden zurück");
-        assert!(budgets(expired, &mut snapshot).is_empty());
+        assert_eq!(
+            calls,
+            [
+                (LegacyQuota::Codex, Duration::from_secs(8)),
+                (LegacyQuota::Claude, Duration::from_secs(8)),
+                (LegacyQuota::Agy, Duration::from_secs(8)),
+                (LegacyQuota::Qwen, Duration::from_secs(5)),
+            ]
+        );
+        assert_eq!(clock.get(), deadline);
+        assert_eq!(
+            snapshot.get(ProviderId::Qwen).unwrap().week_percent,
+            Some(70)
+        );
+        assert_eq!(
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, true),
+            ChannelQuotaSample::Unchanged
+        );
     }
 }
