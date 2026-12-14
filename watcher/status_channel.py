@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone, timedelta
+from functools import partial
 
 VERSION = 1
 MAX_FRAME = 256 * 1024
@@ -271,6 +272,10 @@ class QuotaRefresher:
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._show_qwen = False
+        # A request authorizes one run for the current visibility activation.
+        # Keep it reserved until publication so polling cannot queue duplicates.
+        self._qwen_activation = 0
+        self._qwen_requested = False
         self._last_request_monotonic = 0.0
         self._generation = 0
         self._fetched_unix_ms: int | None = None
@@ -285,19 +290,29 @@ class QuotaRefresher:
             if self._cleanup_error is not None:
                 raise self._cleanup_error
             self._last_request_monotonic = now
-            qwen_newly_enabled = show_qwen and not self._show_qwen
-            self._show_qwen = show_qwen
+            if show_qwen != self._show_qwen:
+                self._show_qwen = show_qwen
+                self._qwen_activation += 1
+                self._qwen_requested = False
+                if self._providers is not None:
+                    self._providers.pop("qwen", None)
+                if "qwen" in self._missing_fetchers:
+                    self._missing_fetchers.remove("qwen")
+            stale = (
+                self._fetched_unix_ms is not None
+                and time.time() * 1000.0 - self._fetched_unix_ms
+                >= self._refresh_interval * 1000.0
+            )
+            if show_qwen and not self._qwen_requested and (
+                self._providers is None or "qwen" not in self._providers or stale
+            ):
+                self._qwen_requested = True
+                self._wake.set()
             if self._thread is None and not self._stop.is_set():
                 self._in_flight = True
                 self._thread = threading.Thread(target=self._loop, daemon=True)
                 self._thread.start()
-            elif qwen_newly_enabled or (
-                not self._in_flight
-                and self._providers is not None
-                and self._fetched_unix_ms is not None
-                and (time.time() * 1000.0 - self._fetched_unix_ms)
-                >= self._refresh_interval * 1000.0
-            ):
+            elif not self._in_flight and stale:
                 self._wake.set()
             measured: dict = {
                 "pending": self._providers is None,
@@ -316,18 +331,21 @@ class QuotaRefresher:
             if self._cleanup_error is not None:
                 raise self._cleanup_error
 
-    def _start_qwen(self, arguments: list[str], **options) -> subprocess.Popen | None:
+    def _start_qwen(
+        self, activation: int, arguments: list[str], **options
+    ) -> subprocess.Popen | None:
         # Serialize the actual spawn with changes acknowledged by snapshot().
         with self._lock:
-            if not self._show_qwen or self._stop.is_set():
+            if activation != self._qwen_activation or self._stop.is_set():
                 return None
             return subprocess.Popen(arguments, **options)
 
-    def _fetch(self, name: str, argv: list[str], timeout_s: float) -> str | None:
+    def _fetch(
+        self, argv: list[str], timeout_s: float,
+        start: Callable[..., subprocess.Popen | None] | None,
+    ) -> str | None:
         try:
-            return _run_quota_fetcher(
-                argv, timeout_s, self._stop, self._start_qwen if name == "qwen" else None,
-            )
+            return _run_quota_fetcher(argv, timeout_s, self._stop, start)
         except CleanupFailed as error:
             # Publish from the failing worker even if another fetcher is still running.
             with self._lock:
@@ -341,14 +359,15 @@ class QuotaRefresher:
             return None
 
     def _run_once(
-        self, show_qwen: bool
+        self, qwen_activation: int | None
     ) -> tuple[dict[str, str | None], list[str]]:
         tools_dir = self._tools_dir if self._tools_dir is not None else _quota_tools_dir()
-        specs = _quota_fetcher_specs(tools_dir, show_qwen)
+        specs = _quota_fetcher_specs(tools_dir, show_qwen=qwen_activation is not None)
+        start_qwen = partial(self._start_qwen, qwen_activation)
         results: dict[str, str | None] = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs)) as pool:
             futures = {
-                pool.submit(self._fetch, name, argv, timeout_s): name
+                pool.submit(self._fetch, argv, timeout_s, start_qwen if name == "qwen" else None): name
                 for name, argv, timeout_s in specs
             }
             for future, name in futures.items():
@@ -361,9 +380,12 @@ class QuotaRefresher:
     def _loop(self) -> None:
         while not self._stop.is_set():
             with self._lock:
-                show_qwen = self._show_qwen
+                # Consume the wake alongside its request. A request arriving
+                # during a run must still wake the next cycle.
+                self._wake.clear()
+                qwen_activation = self._qwen_activation if self._qwen_requested else None
                 idle_for = time.monotonic() - self._last_request_monotonic
-                if self._providers is not None and idle_for > self._idle_pause:
+                if qwen_activation is None and self._providers is not None and idle_for > self._idle_pause:
                     self._in_flight = False
                     should_pause = True
                 else:
@@ -371,19 +393,23 @@ class QuotaRefresher:
                     should_pause = False
             if should_pause:
                 self._wake.wait(timeout=1.0)
-                self._wake.clear()
                 continue
-            results, missing = self._run_once(show_qwen)
+            results, missing = self._run_once(qwen_activation)
             with self._lock:
                 if self._stop.is_set():
                     break
+                if qwen_activation == self._qwen_activation:
+                    self._qwen_requested = False
+                elif qwen_activation is not None:
+                    results.pop("qwen", None)
+                    if "qwen" in missing:
+                        missing.remove("qwen")
                 self._providers = results
                 self._missing_fetchers = missing
                 self._generation += 1
                 self._fetched_unix_ms = int(time.time() * 1000)
                 self._in_flight = False
             self._wake.wait(timeout=self._refresh_interval)
-            self._wake.clear()
 
     def stop(self) -> None:
         with self._lock:

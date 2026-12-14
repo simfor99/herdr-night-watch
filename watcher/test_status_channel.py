@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import queue
 import select
 import shutil
 import signal
@@ -20,6 +21,60 @@ BOOT_TICKS = '134362026865000000'
 
 
 class StatusChannelTests(unittest.TestCase):
+    def test_only_visible_quota_requests_authorize_qwen_refreshes(self):
+        refresher = channel.QuotaRefresher(tools_dir=Path('/unused'))
+        completed = queue.Queue()
+        advance = queue.Queue()
+
+        def wait_for_next_cycle(timeout):
+            completed.put(None)
+            return advance.get(timeout=3)
+
+        def fake_fetch(argv, timeout_s, stop_event, start):
+            if start is not None:
+                start(argv)
+            return Path(argv[0]).name
+
+        with (
+            patch.object(refresher._wake, 'wait', side_effect=wait_for_next_cycle),
+            patch.object(channel, '_run_quota_fetcher', side_effect=fake_fetch) as fetch,
+            patch.object(channel.subprocess, 'Popen') as popen,
+        ):
+            try:
+                refresher.snapshot(show_qwen=True)
+                completed.get(timeout=3)
+                first = refresher.snapshot(show_qwen=True)
+                self.assertIn('qwen', first['providers'])
+                self.assertEqual(popen.call_count, 1)
+
+                # Simulate the periodic timer with no new quota request.
+                for generation in (2, 3):
+                    advance.put(False)
+                    completed.get(timeout=3)
+                    self.assertEqual(refresher._generation, generation)
+                    self.assertIn('agy', refresher._providers)
+                    self.assertNotIn('qwen', refresher._providers)
+                    self.assertEqual(popen.call_count, 1)
+                self.assertEqual(fetch.call_count, 13)
+
+                hidden = refresher.snapshot(show_qwen=False)
+                self.assertNotIn('qwen', hidden['providers'])
+                for _ in range(2):
+                    waiting = refresher.snapshot(show_qwen=True)
+                    self.assertNotIn('qwen', waiting['providers'])
+                    self.assertEqual(waiting['quota_generation'], 3)
+                advance.put(True)
+                completed.get(timeout=3)
+                current = refresher.snapshot(show_qwen=True)
+                self.assertEqual(current['quota_generation'], 4)
+                self.assertIn('qwen', current['providers'])
+                self.assertEqual(popen.call_count, 2)
+                self.assertNotIn('qwen', refresher.snapshot(show_qwen=False)['providers'])
+            finally:
+                refresher._stop.set()
+                advance.put(True)
+                refresher.stop()
+
     def test_disabling_qwen_before_popen_skips_the_fetcher(self):
         reached_path_check = threading.Event()
         continue_to_spawn = threading.Event()

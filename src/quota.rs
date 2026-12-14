@@ -3792,7 +3792,7 @@ fn fetch_legacy_quota_samples(
     if quotas.is_empty() {
         return;
     }
-    let distro = crate::configuration::load().distro;
+    let config = crate::configuration::load();
     run_legacy_quota_samples(
         snapshot,
         quotas,
@@ -3809,8 +3809,17 @@ fn fetch_legacy_quota_samples(
             let mut command = Command::new("wsl.exe");
             command
                 .creation_flags(CREATE_NO_WINDOW)
-                .args(["-d", &distro, "--exec", "timeout", "-s", "KILL", &timeout])
-                .args(legacy_quota_command(quota).0);
+                .args([
+                    "-d",
+                    &config.distro,
+                    "--exec",
+                    "timeout",
+                    "-s",
+                    "KILL",
+                    &timeout,
+                ])
+                .args(legacy_quota_command(quota).0)
+                .args((quota == LegacyQuota::Agy).then_some(config.watcher_path.as_str()));
             if quota == LegacyQuota::Qwen && !crate::backend::quota_show_qwen() {
                 return None;
             }
@@ -7607,6 +7616,44 @@ mod track56_pool_pacing_tests {
             legacy_quota_command(LegacyQuota::Claude).0.last(),
             Some(&"--read")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn embedded_agy_finds_tools_beside_configured_watcher_directory() {
+        let checkout =
+            std::env::temp_dir().join(format!("hnw checkout '$(); {}", std::process::id()));
+        std::fs::create_dir(&checkout).unwrap();
+        let tools = checkout.join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::create_dir(checkout.join("watcher")).unwrap();
+        std::fs::write(
+            tools.join("llm_account.py"),
+            r#"
+ACTIVE = "active"
+ADAPTERS = {"agy": None}
+def load_registry():
+    return {"providers": {"agy": {"slots": [{"state": ACTIVE}]}}}
+def fetch_provider_status(adapter, *, write_quotas):
+    return {"providers": {"agy": {"primary_lane": "gem", "accounts": [],
+        "active_account": "fixture",
+        "effective": {"lanes": {"gem": {"pooled_count": 1}}}}}}
+"#,
+        )
+        .unwrap();
+        let (arguments, _) = legacy_quota_command(LegacyQuota::Agy);
+        let output = std::process::Command::new("/usr/bin/python3")
+            .arg("-I")
+            .args(&arguments[1..])
+            .arg(checkout.join("watcher/herdr-night-watch.py"))
+            .env_clear()
+            .env("HOME", &checkout)
+            .output();
+        std::fs::remove_dir_all(&checkout).unwrap();
+        let output = output.expect("run embedded AGY script against the fixture");
+        assert!(output.status.success());
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["active_account"], "fixture");
     }
 
     #[cfg(target_os = "linux")]
