@@ -95,6 +95,9 @@ def _quota_tools_dir() -> Path:
     override = os.environ.get("HERDR_NIGHT_WATCH_TOOLS")
     if override:
         return Path(override)
+    checkout_tools = Path(__file__).resolve().parent.parent / "tools"
+    if checkout_tools.is_dir():
+        return checkout_tools
     return Path.home() / "projects" / "herdr-night-watch" / "tools"
 
 
@@ -122,12 +125,69 @@ def _quota_fetcher_specs(tools_dir: Path, show_qwen: bool) -> list[tuple[str, li
     return specs
 
 
+def _group_has_live_members(group_id: int) -> bool:
+    for entry in os.listdir("/proc"):
+        if not entry.isdecimal():
+            continue
+        pid = int(entry)
+        try:
+            if os.getpgid(pid) != group_id:
+                continue
+        except ProcessLookupError:
+            continue
+        try:
+            # The command name can contain spaces and closing parentheses.
+            state, _, group, *_ = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            # A vanished PID is normal. An unreadable member is uncertain.
+            try:
+                current_group = os.getpgid(pid)
+            except ProcessLookupError:
+                continue
+            if current_group == group_id:
+                raise
+            continue
+        # The PID may have been reused between getpgid and the stat read.
+        if int(group) == group_id and state not in {b"Z", b"X"}:
+            return True
+    return False
+
+
+def _reap_quota_group(child: subprocess.Popen) -> None:
+    # Keep the leader unreaped until after the last group signal. Its reserved
+    # PID prevents another process group from acquiring this numeric ID.
+    scan_error = None
+    try:
+        for sig, grace in ((signal.SIGTERM, 0.3), (signal.SIGKILL, 1.0)):
+            deadline = time.monotonic() + grace
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, sig)
+            while time.monotonic() < deadline:
+                # A child created during the first scan may only appear in the
+                # second. A dead member cannot fork after it has been observed.
+                try:
+                    empty = (not _group_has_live_members(child.pid)
+                             and not _group_has_live_members(child.pid))
+                except (OSError, ValueError, IndexError) as error:
+                    # Keep signaling the reserved group even if a scan fails.
+                    scan_error = error
+                    empty = False
+                if empty:
+                    child.wait(timeout=remaining(deadline, grace))
+                    return
+                if sig == signal.SIGKILL:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(child.pid, sig)
+                time.sleep(0.02)
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired) as error:
+        raise CleanupFailed("Quota process group cleanup not confirmed") from error
+    raise CleanupFailed("Quota process group cleanup not confirmed") from scan_error
+
+
 def _run_quota_fetcher(
     arguments: list[str],
     timeout_s: float,
     stop_event: threading.Event,
-    quota_children: set[subprocess.Popen],
-    quota_children_lock: threading.Lock,
 ) -> str | None:
     if stop_event.is_set():
         return None
@@ -138,9 +198,6 @@ def _run_quota_fetcher(
     try:
         child = subprocess.Popen(
             [sys.executable, "-c", wrapper, *arguments],
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
@@ -148,45 +205,32 @@ def _run_quota_fetcher(
         )
     except OSError:
         return None
-    with quota_children_lock:
-        if stop_event.is_set():
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                child.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-            return None
-        quota_children.add(child)
+
     try:
-        stdout, _ = child.communicate(timeout=timeout_s)
-        if child.returncode != 0:
+        with child.stdout as pipe:
+            os.set_blocking(pipe.fileno(), False)
+            deadline = time.monotonic() + timeout_s
+            output = bytearray()
+            while not stop_event.is_set() and time.monotonic() < deadline:
+                # waitid observes the exit without releasing the group's ID.
+                exited = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                chunk = pipe.read(QUOTA_MAX_STDOUT_BYTES + 1 - len(output))
+                if chunk:
+                    output.extend(chunk)
+                    if len(output) > QUOTA_MAX_STDOUT_BYTES:
+                        return None
+                    continue
+                if exited is not None:
+                    if exited.si_code != os.CLD_EXITED or exited.si_status != 0:
+                        return None
+                    result = output.decode("utf-8", errors="replace")
+                    return result if len(result.encode("utf-8")) <= QUOTA_MAX_STDOUT_BYTES else None
+                stop_event.wait(0.02)
             return None
-        if len(stdout.encode("utf-8")) > QUOTA_MAX_STDOUT_BYTES:
-            return None
-        return stdout
-    except (subprocess.TimeoutExpired, OSError):
+    except OSError:
         return None
     finally:
-        try:
-            os.killpg(child.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            child.wait(timeout=0.3)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                child.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-        with quota_children_lock:
-            quota_children.discard(child)
+        _reap_quota_group(child)
 
 
 class QuotaRefresher:
@@ -216,8 +260,7 @@ class QuotaRefresher:
         self._fetched_unix_ms: int | None = None
         self._providers: dict[str, str | None] | None = None
         self._in_flight = False
-        self._quota_children_lock = threading.Lock()
-        self._quota_children: set[subprocess.Popen] = set()
+        self._cleanup_error: CleanupFailed | None = None
 
     def snapshot(self, *, show_qwen: bool) -> dict:
         now = time.monotonic()
@@ -256,14 +299,15 @@ class QuotaRefresher:
                     argv,
                     timeout_s,
                     self._stop,
-                    self._quota_children,
-                    self._quota_children_lock,
                 ): name
                 for name, argv, timeout_s in specs
             }
             for future, name in futures.items():
                 try:
                     results[name] = future.result()
+                except CleanupFailed as error:
+                    self._cleanup_error = error
+                    self._stop.set()
                 except Exception:  # noqa: BLE001
                     results[name] = None
         return results
@@ -297,29 +341,13 @@ class QuotaRefresher:
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
-        with self._quota_children_lock:
-            active = list(self._quota_children)
-        for child in active:
-            try:
-                os.killpg(child.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
         thread = self._thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=1.5)
-        with self._quota_children_lock:
-            leftover = list(self._quota_children)
-        for child in leftover:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                child.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-            with self._quota_children_lock:
-                self._quota_children.discard(child)
+        if thread is not None:
+            thread.join(timeout=2)
+            if thread.is_alive():
+                raise CleanupFailed("Quota worker shutdown not confirmed")
+        if self._cleanup_error is not None:
+            raise self._cleanup_error
 
 
 def _alarm(_signum, _frame):
@@ -428,11 +456,13 @@ def serve(watcher) -> int:
         signal.setitimer(signal.ITIMER_REAL, 0)
         # Prevent a second EOF signal from interrupting mandatory cleanup.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        quota_refresher.stop()
-        with _children_lock:
-            remaining_children = list(_children)
-        for child in remaining_children:
-            reap(child)
+        try:
+            quota_refresher.stop()
+        finally:
+            with _children_lock:
+                remaining_children = list(_children)
+            for child in remaining_children:
+                reap(child)
         try:
             transport.write(json.dumps({"version": VERSION, "closed": True}) + "\n")
             transport.flush()

@@ -221,7 +221,33 @@ fn spawn_watcher() -> Result<()> {
     Ok(())
 }
 
-pub fn poll_quotas(show_qwen: bool) -> Result<crate::status_channel::QuotaReply> {
+pub fn quota_show_qwen() -> bool {
+    QUOTA_SHOW_QWEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_quota_show_qwen(show: bool) {
+    if QUOTA_SHOW_QWEN.swap(show, std::sync::atomic::Ordering::AcqRel) == show {
+        return;
+    }
+    let sender = QUOTA_VISIBILITY_WAKE.get_or_init(|| {
+        // A single queued wake is enough: the worker reads the latest value.
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        thread::spawn(move || {
+            while receiver.recv().is_ok() {
+                if let Some(transport) = STATUS_TRANSPORT.get() {
+                    let _ = transport
+                        .lock()
+                        .unwrap()
+                        .sync_quota_visibility(&QUOTA_SHOW_QWEN);
+                }
+            }
+        });
+        sender
+    });
+    let _ = sender.try_send(());
+}
+
+pub fn poll_quotas() -> Result<crate::status_channel::QuotaReply> {
     use crate::status_channel::QuotaReply;
 
     if STATUS_CLOSING.load(std::sync::atomic::Ordering::Acquire) {
@@ -233,7 +259,7 @@ pub fn poll_quotas(show_qwen: bool) -> Result<crate::status_channel::QuotaReply>
     let Ok(mut channel) = transport.try_lock() else {
         return Ok(QuotaReply::Waiting);
     };
-    channel.poll_quotas(show_qwen)
+    channel.poll_quotas(quota_show_qwen())
 }
 
 pub fn status() -> Result<WatchStatus> {
@@ -522,6 +548,9 @@ pub fn open_log() -> Result<()> {
     Ok(())
 }
 
+static QUOTA_SHOW_QWEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static QUOTA_VISIBILITY_WAKE: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> =
+    std::sync::OnceLock::new();
 static STATUS_INPUT: std::sync::OnceLock<crate::status_channel::Input> = std::sync::OnceLock::new();
 static STATUS_TRANSPORT: std::sync::OnceLock<std::sync::Mutex<crate::status_channel::Channel>> = std::sync::OnceLock::new();
 static STATUS_CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

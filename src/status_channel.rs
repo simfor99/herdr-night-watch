@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,6 +50,7 @@ struct Session {
     sequence: u64,
     generation: u64,
     quota_id: Option<u64>,
+    quota_show_qwen: Option<bool>,
     quota_reply: Option<QuotaReply>,
     quota_unsupported: bool,
 }
@@ -133,6 +135,51 @@ impl Channel {
         if let Some(reply) = session.quota_reply.take() {
             return Ok(reply);
         }
+        self.send_quota(show_qwen)?;
+        Ok(QuotaReply::Waiting)
+    }
+
+    pub fn sync_quota_visibility(&mut self, preference: &AtomicBool) -> Result<()> {
+        let show_qwen = preference.load(Ordering::Acquire);
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        if session.quota_unsupported
+            || session.quota_show_qwen.is_none_or(|sent| sent == show_qwen)
+        {
+            return Ok(());
+        }
+
+        // The helper has one incoming queue slot. Wait for the previous frame
+        // before sending the new preference, independently of the UI poll.
+        if let Err(error) = Self::receive_pending_quota(session, REQUEST_TIMEOUT) {
+            self.close();
+            return Err(error);
+        }
+        let show_qwen = preference.load(Ordering::Acquire);
+        if !session.quota_unsupported && session.quota_show_qwen != Some(show_qwen) {
+            session.quota_reply = None;
+            self.send_quota(show_qwen)?;
+        }
+        Ok(())
+    }
+
+    fn receive_pending_quota(session: &mut Session, timeout: Duration) -> Result<()> {
+        if session.quota_id.is_some() {
+            let response = session
+                .frames
+                .recv_timeout(timeout)
+                .map_err(|error| anyhow!("Kontingentkanal antwortet nicht: {error}"))?
+                .map_err(|error| anyhow!(error))?;
+            if !session.accept_quota(&response) {
+                bail!("Ungültige Kontingentantwort");
+            }
+        }
+        Ok(())
+    }
+
+    fn send_quota(&mut self, show_qwen: bool) -> Result<()> {
+        let session = self.session.as_mut().unwrap();
         self.id += 1;
         let mut input = self.input.lock().unwrap();
         if input.closing {
@@ -146,7 +193,8 @@ impl Channel {
         writeln!(writer, "{frame}")?;
         writer.flush()?;
         session.quota_id = Some(self.id);
-        Ok(QuotaReply::Waiting)
+        session.quota_show_qwen = Some(show_qwen);
+        Ok(())
     }
 
     fn request_with_timeout(
@@ -224,10 +272,14 @@ impl Channel {
                     sequence: 0,
                     generation: self.id,
                     quota_id: None,
+                    quota_show_qwen: None,
                     quota_reply: None,
                     quota_unsupported: false,
                 });
             }
+            let session = self.session.as_mut().unwrap();
+            let deadline = Instant::now() + timeout;
+            Self::receive_pending_quota(session, timeout)?;
             self.id += 1;
             {
                 let mut input = self.input.lock().unwrap();
@@ -245,18 +297,11 @@ impl Channel {
                 )?;
                 writer.flush()?;
             }
-            let session = self.session.as_mut().unwrap();
-            let deadline = Instant::now() + timeout;
-            let response = loop {
-                let response = session
-                    .frames
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .map_err(|e| anyhow!("Statuskanal antwortet nicht: {e}"))?
-                    .map_err(|e| anyhow!(e))?;
-                if !session.accept_quota(&response) {
-                    break response;
-                }
-            };
+            let response = session
+                .frames
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|e| anyhow!("Statuskanal antwortet nicht: {e}"))?
+                .map_err(|e| anyhow!(e))?;
             if response["version"] != 1 || response["id"].as_u64() != Some(self.id) {
                 bail!("Statusantwort passt nicht zur Anfrage");
             }
@@ -861,6 +906,50 @@ print(json.dumps({{'version':1,'closed':True}}),flush=True)
     }
 
     #[test]
+    fn hiding_qwen_updates_the_sampler_before_its_next_tick_with_a_reply_pending() {
+        let mut channel = channel();
+        let body = r#"if r['op']=='quotas':
+  if r['show_qwen']:
+   time.sleep(0.05)
+  visibility = r['show_qwen']
+  quota_requests = locals().get('quota_requests', 0) + 1
+  payload = {'show_qwen': visibility}
+ else:
+  payload = {'scheduled_qwen': locals().get('visibility', False),
+             'quota_requests': locals().get('quota_requests', 0)}
+ print(json.dumps({'version':1,'id':r['id'],'sequence':r['id'],
+                   'generated_unix_ms':1,r['op']:payload}),flush=True)"#;
+        let preference = AtomicBool::new(true);
+        assert_eq!(
+            channel.request("a".into(), helper(body)).unwrap()["quota_requests"],
+            0
+        );
+        channel.sync_quota_visibility(&preference).unwrap();
+        assert_eq!(
+            channel.request("a".into(), helper(body)).unwrap()["quota_requests"],
+            0
+        );
+
+        assert!(matches!(
+            channel.poll_quotas(true).unwrap(),
+            QuotaReply::Waiting
+        ));
+        assert!(channel.session.as_ref().unwrap().quota_id.is_some());
+        preference.store(false, Ordering::Release);
+        channel.sync_quota_visibility(&preference).unwrap();
+        channel.sync_quota_visibility(&preference).unwrap();
+
+        // Simulate the sampler's next tick before the UI makes any new poll.
+        let tick = channel.request("a".into(), helper(body)).unwrap();
+        assert_eq!(tick["scheduled_qwen"], false);
+        assert_eq!(tick["quota_requests"], 2);
+        let QuotaReply::Sample { payload, .. } = channel.poll_quotas(false).unwrap() else {
+            panic!("expected the reply for the updated visibility");
+        };
+        assert_eq!(payload["show_qwen"], false);
+    }
+
+    #[test]
     fn old_helper_rejects_quotas_without_an_id_and_keeps_serving_status() {
         let mut channel = channel();
         let body = format!(
@@ -871,6 +960,9 @@ print(json.dumps({{'version':1,'closed':True}}),flush=True)
             channel.poll_quotas(false).unwrap(),
             QuotaReply::Waiting
         ));
+        channel
+            .sync_quota_visibility(&AtomicBool::new(true))
+            .unwrap();
         let second = channel.request("a".into(), helper(&body)).unwrap();
         assert!(matches!(
             channel.poll_quotas(false).unwrap(),

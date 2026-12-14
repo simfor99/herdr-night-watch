@@ -3505,22 +3505,23 @@ fn apply_provider_samples<'a>(
 }
 
 #[cfg(windows)]
-pub fn fetch_live_snapshot(current: &QuotaSnapshot, show_qwen: bool) -> QuotaSnapshot {
+pub fn fetch_live_snapshot(current: &QuotaSnapshot) -> QuotaSnapshot {
     use crate::status_channel::QuotaReply;
     use std::time::Duration;
 
     let mut updated = current.clone();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        match crate::backend::poll_quotas(show_qwen) {
+        match crate::backend::poll_quotas() {
             Ok(QuotaReply::Waiting) => {}
             Ok(QuotaReply::Sample { session, payload }) => {
+                let show_qwen = crate::backend::quota_show_qwen();
                 if !apply_channel_quotas_payload(&mut updated, session, &payload, show_qwen) {
                     break;
                 }
             }
             Ok(QuotaReply::Unsupported) => {
-                fetch_legacy_quota_samples(&mut updated, show_qwen);
+                fetch_legacy_quota_samples(&mut updated);
                 return updated;
             }
             Err(_) => break,
@@ -3538,7 +3539,7 @@ pub fn fetch_live_snapshot(current: &QuotaSnapshot, show_qwen: bool) -> QuotaSna
 }
 
 #[cfg(windows)]
-fn fetch_legacy_quota_samples(snapshot: &mut QuotaSnapshot, show_qwen: bool) {
+fn fetch_legacy_quota_samples(snapshot: &mut QuotaSnapshot) {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::time::Duration;
@@ -3586,6 +3587,7 @@ fn fetch_legacy_quota_samples(snapshot: &mut QuotaSnapshot, show_qwen: bool) {
         &["/home/simon/projects/herdr-night-watch/tools/fetch_glm.sh"],
         Duration::from_secs(5),
     );
+    let show_qwen = crate::backend::quota_show_qwen();
     let qwen = if show_qwen {
         run(
             &[

@@ -32,7 +32,7 @@ impl Drop for Channel {
     }
 }
 
-fn decode(word: u64, ticks: u64, now: Instant) -> Option<CpuTemperatureUpdate> {
+pub(super) fn decode(word: u64, ticks: u64, now: Instant) -> Option<CpuTemperatureUpdate> {
     let age = Duration::from_millis(ticks.checked_sub(word >> 8)?);
     let temp = word as u8;
     if word == 0 || age >= CPU_TEMPERATURE_STALE_AFTER || temp > 150 {

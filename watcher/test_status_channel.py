@@ -3,21 +3,58 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import call, patch
+
+from watcher import status_channel as channel
 
 DIRECTORY = Path(__file__).resolve().parent
 BOOT_TICKS = '134362026865000000'
 
 
 class StatusChannelTests(unittest.TestCase):
-    def start(self, body, setup=''):
+    def test_group_scan_only_reads_stat_for_candidate_members(self):
+        with (
+            patch.object(channel.os, 'listdir', return_value=['self', '10', '11', '12', '13', '14']),
+            patch.object(channel.os, 'getpgid', side_effect=[
+                99, ProcessLookupError(), 42, 42, 42,
+            ]),
+            patch.object(channel.Path, 'read_bytes', autospec=True, side_effect=[
+                b'12 (name with ) parens) Z 1 42',
+                b'13 (reused pid) S 1 99',
+                b'14 (member) S 1 42',
+            ]) as read_stat,
+        ):
+            self.assertTrue(channel._group_has_live_members(42))
+            self.assertEqual(read_stat.call_args_list, [
+                call(Path('/proc/12/stat')),
+                call(Path('/proc/13/stat')),
+                call(Path('/proc/14/stat')),
+            ])
+
+    def test_group_scan_rechecks_missing_stat(self):
+        for current_group in (ProcessLookupError(), 99, 42):
+            with (
+                self.subTest(current_group=current_group),
+                patch.object(channel.os, 'listdir', return_value=['10']),
+                patch.object(channel.os, 'getpgid', side_effect=[42, current_group]),
+                patch.object(channel.Path, 'read_bytes', side_effect=FileNotFoundError),
+            ):
+                if current_group == 42:
+                    with self.assertRaises(FileNotFoundError):
+                        channel._group_has_live_members(42)
+                else:
+                    self.assertFalse(channel._group_has_live_members(42))
+
+    def start(self, body, setup='', helper_dir=DIRECTORY):
         script = f'''import sys,types,os,time,signal
-sys.path.insert(0,{str(DIRECTORY)!r})
+sys.path.insert(0,{str(helper_dir)!r})
 import status_channel as channel
 {setup}
 def payload():
@@ -103,7 +140,11 @@ raise SystemExit(channel.serve(watcher))
 
     def test_quotas_op_is_non_blocking_and_delivers_provider_payloads(self):
         with tempfile.TemporaryDirectory() as folder:
-            tools_dir = Path(folder)
+            tools_dir = Path(folder) / 'tools'
+            tools_dir.mkdir()
+            helper_dir = Path(folder) / 'watcher'
+            helper_dir.mkdir()
+            shutil.copyfile(DIRECTORY / 'status_channel.py', helper_dir / 'status_channel.py')
             (tools_dir / 'fetch_agy_quota.py').write_text("print('{\"accounts\":[]}')\n", encoding='utf-8')
             glm_sh = tools_dir / 'fetch_glm.sh'
             glm_sh.write_text("#!/bin/sh\necho '{\"data\":{\"limits\":[]}}'\n", encoding='utf-8')
@@ -112,8 +153,8 @@ raise SystemExit(channel.serve(watcher))
             (tools_dir / 'fetch_claude_quota.py').write_text("import sys; print('{\"week\":{\"used_percentage\":10}}')\n", encoding='utf-8')
             (tools_dir / 'fetch_qwen_quota.py').write_text("print('{\"month\":{\"remaining_percent\":80}}')\n", encoding='utf-8')
 
-            setup = f"os.environ['HERDR_NIGHT_WATCH_TOOLS'] = {str(tools_dir)!r}"
-            child = self.start("    return {'ok': True}", setup)
+            setup = "os.environ.pop('HERDR_NIGHT_WATCH_TOOLS', None)"
+            child = self.start("    return {'ok': True}", setup, helper_dir=helper_dir)
             # First quotas request returns immediately without blocking status.
             child.stdin.write((json.dumps({'version': 1, 'op': 'quotas', 'id': 1, 'show_qwen': False}) + '\n').encode())
             child.stdin.flush()
@@ -185,6 +226,87 @@ raise SystemExit(channel.serve(watcher))
             child.wait(timeout=4)
             stat = Path(f'/proc/{fetcher_pid}/stat')
             self.assertTrue(not stat.exists() or stat.read_text().split()[2] == 'Z', f'live quota fetcher {fetcher_pid}')
+
+    def test_quota_cleanup_with_exited_leader_and_stubborn_descendant(self):
+        for scan_override in ('', 'return True', 'raise PermissionError()'):
+            with self.subTest(scan_override=scan_override), tempfile.TemporaryDirectory() as folder:
+                tools_dir = Path(folder)
+                pidfile = tools_dir / 'descendant_pid'
+                leader_file = tools_dir / 'leader_pid'
+                unrelated = self.start("    return {}")
+                descendant = f"""
+import os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path({str(pidfile)!r}).write_text(str(os.getpid()))
+time.sleep(10)
+"""
+                (tools_dir / 'fetch_agy_quota.py').write_text(f"""
+import os, subprocess, sys, time
+from pathlib import Path
+subprocess.Popen([sys.executable, '-c', {descendant!r}])
+while not Path({str(pidfile)!r}).exists():
+    time.sleep(0.01)
+Path({str(leader_file)!r}).write_text(str(os.getpid()))
+print('{{"accounts":[]}}')
+""")
+                setup = f"os.environ['HERDR_NIGHT_WATCH_TOOLS'] = {str(tools_dir)!r}"
+                if scan_override:
+                    setup += f"\ndef uncertain_scan(group_id):\n    {scan_override}\n"
+                    setup += "channel._group_has_live_members = uncertain_scan"
+                child = self.start("    return {}", setup)
+                child.stdin.write(b'{"version":1,"id":1,"op":"quotas"}\n')
+                child.stdin.flush()
+                self.assertIn('quotas', self.response(child))
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    try:
+                        leader_pid = int(leader_file.read_text())
+                        if self.process_state(leader_pid) in {b'Z', b'X'}:
+                            break
+                    except (FileNotFoundError, ValueError):
+                        pass
+                    time.sleep(0.01)
+                else:
+                    self.fail('quota group leader did not exit')
+                pid = int(pidfile.read_text())
+                child.stdin.close()
+                if not scan_override:
+                    self.assertTrue(self.response(child, timeout=3)['closed'])
+                    self.assertEqual(child.wait(timeout=3), 0)
+                else:
+                    self.assertNotEqual(child.wait(timeout=3), 0)
+                    self.assertEqual(child.stdout.read(), b'')
+                self.assertIn(self.process_state(pid), {b'Z', b'X'}, f'live quota descendant {pid}')
+                self.request(unrelated)
+                self.assertEqual(self.response(unrelated)['status'], {})
+
+    @staticmethod
+    def process_state(pid):
+        try:
+            return Path(f'/proc/{pid}/stat').read_bytes().rsplit(b")", 1)[1].split()[0]
+        except FileNotFoundError:
+            return b'X'
+
+    def test_installed_fetcher_next_to_helper(self):
+        with tempfile.TemporaryDirectory() as folder:
+            helper_dir = Path(folder) / 'installed'
+            helper_dir.mkdir()
+            shutil.copyfile(DIRECTORY / 'status_channel.py', helper_dir / 'status_channel.py')
+            fetcher = helper_dir / 'fetch_agy_quota.py'
+            fetcher.touch()
+            setup = f"""
+os.environ['HOME'] = {folder!r}
+os.environ.pop('HERDR_NIGHT_WATCH_TOOLS', None)
+"""
+            child = self.start(
+                "    return {'fetcher': str(channel._resolve_fetcher_script("
+                "channel._quota_tools_dir(), 'fetch_agy_quota.py'))}",
+                setup, helper_dir=helper_dir,
+            )
+            self.request(child)
+            self.assertEqual(self.response(child)['status']['fetcher'], str(fetcher))
+
 
 class WatcherStatusCompatibilityTests(unittest.TestCase):
     def test_existing_cli_and_payload_match_across_states(self):

@@ -280,27 +280,23 @@ impl CpuTemperatureSampler {
                         let local = sensor.read(cancelled);
                         #[cfg(not(target_arch = "x86_64"))]
                         let local: Option<CpuTemperatureUpdate> = None;
-                        cpu_temperature_with_fallback(
-                            local.filter(|u| u.value.is_some()),
-                            cancelled,
-                            || {
-                                if cfg!(target_arch = "x86_64") || Instant::now() < fallback_due {
-                                    return None;
-                                }
-                                let endpoints =
-                                    discover_lhm_endpoints(cancelled).unwrap_or_default();
-                                let sampled_at = Instant::now();
-                                let value = read_cpu_temperature_from_lhm(&endpoints, cancelled)
-                                    .ok()
-                                    .flatten();
-                                fallback_due = Instant::now()
-                                    + cpu_temperature_refresh_interval(
-                                        value.is_some(),
-                                        &mut retry_interval,
-                                    );
-                                Some(CpuTemperatureUpdate { value, sampled_at })
-                            },
-                        )
+                        // A fresh local update can explicitly clear the cached temperature.
+                        cpu_temperature_with_fallback(local, cancelled, || {
+                            if cfg!(target_arch = "x86_64") || Instant::now() < fallback_due {
+                                return None;
+                            }
+                            let endpoints = discover_lhm_endpoints(cancelled).unwrap_or_default();
+                            let sampled_at = Instant::now();
+                            let value = read_cpu_temperature_from_lhm(&endpoints, cancelled)
+                                .ok()
+                                .flatten();
+                            fallback_due = Instant::now()
+                                + cpu_temperature_refresh_interval(
+                                    value.is_some(),
+                                    &mut retry_interval,
+                                );
+                            Some(CpuTemperatureUpdate { value, sampled_at })
+                        })
                     };
                     if let Some(update) = update
                         && (worker_cancellation.is_cancelled() || sender.send(update).is_err())
@@ -1491,6 +1487,25 @@ mod tests {
             })
             .unwrap();
         assert_eq!(sampler.sample(), None);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn fresh_local_null_sample_clears_cached_temperature_without_fallback() {
+        let (temperature_tx, temperature_rx) = mpsc::channel();
+        let mut sampler = CpuTemperatureSampler::from_receiver(temperature_rx);
+        let cancelled = AtomicBool::new(false);
+        let now = Instant::now();
+
+        for (ticks, encoded_temperature, expected) in [(100, 68, Some(68)), (101, 0, None)] {
+            let local = local_cpu::decode((ticks << 8) | encoded_temperature, ticks, now);
+            let update = cpu_temperature_with_fallback(local, &cancelled, || {
+                panic!("a fresh local sample must not trigger fallback")
+            })
+            .expect("forward the fresh local sample");
+            temperature_tx.send(update).unwrap();
+            assert_eq!(sampler.sample(), expected);
+        }
     }
 
     #[test]

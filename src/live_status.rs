@@ -1810,6 +1810,8 @@ impl LiveStatusApp {
         let (media_command_tx, media_rx) = media::spawn_worker();
         let (weather_tx, weather_rx) = mpsc::channel();
         let (quota_tx, quota_rx) = mpsc::channel();
+        let quota_show_qwen = window_settings::live_status_quota_show_qwen();
+        backend::set_quota_show_qwen(quota_show_qwen);
         let session_locked = Arc::clone(&metrics_cancellation.session_locked);
         session_locked.store(is_windows_session_locked(), Ordering::Release);
         let worker_cancellation = Arc::clone(&metrics_cancellation);
@@ -1889,7 +1891,7 @@ impl LiveStatusApp {
             quota_show_agi: window_settings::live_status_quota_show_agi(),
             quota_show_codex: window_settings::live_status_quota_show_codex(),
             quota_show_claude: window_settings::live_status_quota_show_claude(),
-            quota_show_qwen: window_settings::live_status_quota_show_qwen(),
+            quota_show_qwen,
             quota_order: window_settings::live_status_quota_order(),
             quota_drag: None,
             quota_expanded_replaced: std::collections::HashSet::new(),
@@ -2150,6 +2152,16 @@ impl LiveStatusApp {
         }
     }
 
+    fn sync_quota_show_qwen(&mut self, show: bool) {
+        self.quota_show_qwen = show;
+        backend::set_quota_show_qwen(show);
+    }
+
+    fn set_quota_show_qwen(&mut self, show: bool) {
+        self.sync_quota_show_qwen(show);
+        let _ = window_settings::set_live_status_quota_show_qwen(show);
+    }
+
     fn refresh_quota(&mut self) {
         if self.quota_checking
             || !refresh_is_due(
@@ -2164,10 +2176,8 @@ impl LiveStatusApp {
         self.last_quota_fetch = Some(Instant::now());
         let sender = self.quota_tx.clone();
         let snapshot = self.quota_snapshot.clone();
-        // A hidden Qwen card never reaches the network or the agent Chrome.
-        let show_qwen = self.quota_show_qwen;
         thread::spawn(move || {
-            let updated = crate::quota::fetch_live_snapshot(&snapshot, show_qwen);
+            let updated = crate::quota::fetch_live_snapshot(&snapshot);
             let _ = sender.send(updated);
         });
     }
@@ -2492,7 +2502,7 @@ impl eframe::App for LiveStatusApp {
             self.quota_show_agi = window_settings::live_status_quota_show_agi();
             self.quota_show_codex = window_settings::live_status_quota_show_codex();
             self.quota_show_claude = window_settings::live_status_quota_show_claude();
-            self.quota_show_qwen = window_settings::live_status_quota_show_qwen();
+            self.sync_quota_show_qwen(window_settings::live_status_quota_show_qwen());
             self.quota_order = window_settings::live_status_quota_order();
             self.quota_color_glm = window_settings::live_status_quota_color_glm();
             self.quota_color_agi = window_settings::live_status_quota_color_agi();
@@ -3795,8 +3805,7 @@ fn handle_context_menu(app: &mut LiveStatusApp, ui: &mut egui::Ui) {
 
                 let mut show_qwen = app.quota_show_qwen;
                 if ui.checkbox(&mut show_qwen, "Qwen (Alibaba)").changed() {
-                    app.quota_show_qwen = show_qwen;
-                    let _ = window_settings::set_live_status_quota_show_qwen(show_qwen);
+                    app.set_quota_show_qwen(show_qwen);
                 }
                 if app.quota_show_qwen {
                     ui.horizontal(|ui| {
@@ -7455,8 +7464,7 @@ fn render_quota_satellite_window(app: &mut LiveStatusApp, ctx: &egui::Context) {
                                             let _ = window_settings::set_live_status_quota_show_claude(new_val);
                                         }
                                         ProviderId::Qwen => {
-                                            app.quota_show_qwen = new_val;
-                                            let _ = window_settings::set_live_status_quota_show_qwen(new_val);
+                                            app.set_quota_show_qwen(new_val);
                                         }
                                     }
                                 }
