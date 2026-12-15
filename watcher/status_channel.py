@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -177,7 +178,8 @@ def _reap_quota_group(child: subprocess.Popen) -> None:
             deadline = time.monotonic() + grace
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(child.pid, sig)
-            while time.monotonic() < deadline:
+            while True:
+                expired = time.monotonic() >= deadline
                 # A child created during the first scan may only appear in the
                 # second. A dead member cannot fork after it has been observed.
                 try:
@@ -188,8 +190,10 @@ def _reap_quota_group(child: subprocess.Popen) -> None:
                     scan_error = error
                     empty = False
                 if empty:
-                    child.wait(timeout=remaining(deadline, grace))
+                    child.wait(timeout=2)
                     return
+                if expired:
+                    break
                 if sig == signal.SIGKILL:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(child.pid, sig)
@@ -279,10 +283,26 @@ class QuotaRefresher:
         self._last_request_monotonic = 0.0
         self._generation = 0
         self._fetched_unix_ms: int | None = None
+        self._base_fetched_monotonic: float | None = None
+        self._qwen_value: str | None = None
+        self._qwen_missing = False
+        self._qwen_value_activation: int | None = None
+        self._qwen_fetched_monotonic: float | None = None
         self._providers: dict[str, str | None] | None = None
         self._missing_fetchers: list[str] = []
         self._in_flight = False
         self._cleanup_error: CleanupFailed | None = None
+
+    def _qwen_ttl(self) -> float:
+        return max(self._idle_pause, 2.0 * self._refresh_interval)
+
+    def _has_valid_qwen_locked(self, now: float) -> bool:
+        return (
+            self._show_qwen
+            and self._qwen_value_activation == self._qwen_activation
+            and self._qwen_fetched_monotonic is not None
+            and now - self._qwen_fetched_monotonic < self._qwen_ttl()
+        )
 
     def snapshot(self, *, show_qwen: bool) -> dict:
         now = time.monotonic()
@@ -294,17 +314,25 @@ class QuotaRefresher:
                 self._show_qwen = show_qwen
                 self._qwen_activation += 1
                 self._qwen_requested = False
+                self._qwen_value = None
+                self._qwen_missing = False
+                self._qwen_value_activation = None
+                self._qwen_fetched_monotonic = None
                 if self._providers is not None:
                     self._providers.pop("qwen", None)
                 if "qwen" in self._missing_fetchers:
                     self._missing_fetchers.remove("qwen")
-            stale = (
-                self._fetched_unix_ms is not None
-                and time.time() * 1000.0 - self._fetched_unix_ms
-                >= self._refresh_interval * 1000.0
+            base_stale = (
+                self._base_fetched_monotonic is not None
+                and now - self._base_fetched_monotonic >= self._refresh_interval
+            )
+            qwen_valid = self._has_valid_qwen_locked(now)
+            qwen_stale = (
+                self._qwen_fetched_monotonic is not None
+                and now - self._qwen_fetched_monotonic >= self._refresh_interval
             )
             if show_qwen and not self._qwen_requested and (
-                self._providers is None or "qwen" not in self._providers or stale
+                not qwen_valid or qwen_stale
             ):
                 self._qwen_requested = True
                 self._wake.set()
@@ -312,7 +340,7 @@ class QuotaRefresher:
                 self._in_flight = True
                 self._thread = threading.Thread(target=self._loop, daemon=True)
                 self._thread.start()
-            elif not self._in_flight and stale:
+            elif not self._in_flight and (base_stale or (show_qwen and self._qwen_requested)):
                 self._wake.set()
             measured: dict = {
                 "pending": self._providers is None,
@@ -356,13 +384,22 @@ class QuotaRefresher:
                 self._providers = None
                 self._missing_fetchers = []
                 self._fetched_unix_ms = None
+                self._base_fetched_monotonic = None
+                self._qwen_value = None
+                self._qwen_missing = False
+                self._qwen_value_activation = None
+                self._qwen_fetched_monotonic = None
             return None
 
     def _run_once(
-        self, qwen_activation: int | None
+        self, qwen_activation: int | None, *, fetch_base: bool = True
     ) -> tuple[dict[str, str | None], list[str]]:
         tools_dir = self._tools_dir if self._tools_dir is not None else _quota_tools_dir()
         specs = _quota_fetcher_specs(tools_dir, show_qwen=qwen_activation is not None)
+        if not fetch_base:
+            specs = [spec for spec in specs if spec[0] == "qwen"]
+        if not specs:
+            return {}, []
         start_qwen = partial(self._start_qwen, qwen_activation)
         results: dict[str, str | None] = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs)) as pool:
@@ -378,13 +415,21 @@ class QuotaRefresher:
         return results, _missing_quota_fetchers(specs)
 
     def _loop(self) -> None:
+        timed_out = False
         while not self._stop.is_set():
             with self._lock:
                 # Consume the wake alongside its request. A request arriving
                 # during a run must still wake the next cycle.
                 self._wake.clear()
+                now = time.monotonic()
                 qwen_activation = self._qwen_activation if self._qwen_requested else None
-                idle_for = time.monotonic() - self._last_request_monotonic
+                fetch_base = (
+                    timed_out
+                    or qwen_activation is None
+                    or self._base_fetched_monotonic is None
+                    or now - self._base_fetched_monotonic >= self._refresh_interval
+                )
+                idle_for = now - self._last_request_monotonic
                 if qwen_activation is None and self._providers is not None and idle_for > self._idle_pause:
                     self._in_flight = False
                     should_pause = True
@@ -393,23 +438,54 @@ class QuotaRefresher:
                     should_pause = False
             if should_pause:
                 self._wake.wait(timeout=1.0)
+                timed_out = False
                 continue
-            results, missing = self._run_once(qwen_activation)
+            results, missing = self._run_once(qwen_activation, fetch_base=fetch_base)
             with self._lock:
                 if self._stop.is_set():
                     break
-                if qwen_activation == self._qwen_activation:
+                finished_at = time.monotonic()
+                qwen_accepted = (
+                    qwen_activation is not None
+                    and qwen_activation == self._qwen_activation
+                )
+                if qwen_accepted:
                     self._qwen_requested = False
+                    self._qwen_value = results.get("qwen")
+                    self._qwen_missing = "qwen" in missing
+                    self._qwen_value_activation = qwen_activation
+                    self._qwen_fetched_monotonic = finished_at
                 elif qwen_activation is not None:
                     results.pop("qwen", None)
                     if "qwen" in missing:
                         missing.remove("qwen")
-                self._providers = results
-                self._missing_fetchers = missing
-                self._generation += 1
-                self._fetched_unix_ms = int(time.time() * 1000)
+                if fetch_base:
+                    self._base_fetched_monotonic = finished_at
+                    if qwen_activation is None and self._has_valid_qwen_locked(finished_at):
+                        results["qwen"] = self._qwen_value
+                        if self._qwen_missing and "qwen" not in missing:
+                            missing.append("qwen")
+                    self._providers = results
+                    self._missing_fetchers = missing
+                    self._generation += 1
+                    self._fetched_unix_ms = int(time.time() * 1000)
+                elif qwen_accepted and self._providers is not None:
+                    merged = dict(self._providers)
+                    merged["qwen"] = results.get("qwen")
+                    merged_missing = [name for name in self._missing_fetchers if name != "qwen"]
+                    if "qwen" in missing:
+                        merged_missing.append("qwen")
+                    self._providers = merged
+                    self._missing_fetchers = merged_missing
+                    self._generation += 1
+                    self._fetched_unix_ms = int(time.time() * 1000)
                 self._in_flight = False
-            self._wake.wait(timeout=self._refresh_interval)
+                wait_timeout = (
+                    max(0.0, self._refresh_interval - (finished_at - self._base_fetched_monotonic))
+                    if self._base_fetched_monotonic is not None
+                    else self._refresh_interval
+                )
+            timed_out = not self._wake.wait(timeout=wait_timeout)
 
     def stop(self) -> None:
         with self._lock:
@@ -443,11 +519,201 @@ def request_budget(watcher):
         watcher._STATUS_DEADLINE = previous
 
 
+def _wsl_disk() -> dict[str, int] | None:
+    try:
+        disk = os.statvfs("/")
+    except (AttributeError, OSError):
+        return None
+
+    used = disk.f_blocks - disk.f_bfree
+    available = disk.f_bavail
+    usable = used + available
+    if not (0 <= available <= disk.f_bfree <= disk.f_blocks
+            and disk.f_frsize > 0 and usable > 0):
+        return None
+    return {
+        "total_bytes": disk.f_blocks * disk.f_frsize,
+        "available_bytes": available * disk.f_frsize,
+        "used_percent": (100 * used + usable - 1) // usable,
+    }
+
+
+def _wsl_ram_percent() -> int | None:
+    try:
+        contents = Path("/proc/meminfo").read_text(encoding="ascii")
+        counters = {}
+        for line in contents.splitlines():
+            name, _, value = line.partition(":")
+            if name in {"MemTotal", "MemAvailable"}:
+                match = re.fullmatch(r"\s*([0-9]+)\s+kB\s*", value)
+                if match is None or name in counters:
+                    return None
+                counters[name] = int(match[1])
+        total, available = counters["MemTotal"], counters["MemAvailable"]
+    except (OSError, ValueError, KeyError):
+        return None
+    if total > 0 and 0 <= available <= total:
+        return 100 * (total - available) // total
+    return None
+
+
+_BUDDYINFO_ROW = re.compile(r"Node\s+([0-9]+),\s+zone\s+(\S+)\s+([0-9]+(?:\s+[0-9]+)*)")
+_GUARD_TIMER = "buddyinfo-defrag-guard.timer"
+_GUARD_SERVICE = "buddyinfo-defrag-guard.service"
+_GUARD_POLL_SECONDS = 30
+_GUARD_CACHE_SECONDS = 35
+_GUARD_RUN_MAX_AGE_SECONDS = 120  # The installed timer runs every minute.
+
+
+def _wsl_order7_blocks() -> int | None:
+    try:
+        contents = Path("/proc/buddyinfo").read_text(encoding="ascii")
+        zones = set()
+        width = None
+        total = 0
+        for line in filter(str.strip, contents.splitlines()):
+            match = _BUDDYINFO_ROW.fullmatch(line.strip())
+            if match is None:
+                return None
+            node, zone, raw_counts = match.groups()
+            key = (int(node), zone)
+            counts = raw_counts.split()
+            if len(counts) <= 7 or (width is not None and len(counts) != width) or key in zones:
+                return None
+            zones.add(key)
+            width = len(counts)
+            total += sum(int(count) for count in counts[7:])
+        if zones and total < 2**64:
+            return total
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+class _GuardStatus:
+    """Refresh on demand, with a single bounded probe outside the request thread."""
+
+    def __init__(self):
+        self._thread: threading.Thread | None = None
+        self._next_probe = 0.0
+        self._sample: tuple[bool, float] | None = None
+        self._lock = threading.Lock()
+        self._closed = False
+        self._child: subprocess.Popen | None = None
+
+    def snapshot(self) -> bool | None:
+        now = time.monotonic()
+        if now >= self._next_probe and (self._thread is None or not self._thread.is_alive()):
+            self._next_probe = now + _GUARD_POLL_SECONDS
+            self._thread = threading.Thread(target=self._refresh, daemon=True)
+            self._thread.start()
+        sample = self._sample
+        return sample[0] if sample is not None and now < sample[1] else None
+
+    def _query(self, *arguments: str) -> str:
+        # Both commands are read-only and use no pager or child commands.
+        with self._lock:
+            if self._closed:
+                raise OSError("Status channel closed")
+            child = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+            self._child = child
+        try:
+            with child:
+                try:
+                    output, _ = child.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    raise
+            if child.returncode != 0:
+                raise OSError("Guard query failed")
+            return output
+        finally:
+            with self._lock:
+                self._child = None
+
+    def _refresh(self) -> None:
+        try:
+            self._sample = self._measure()
+        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+            self._sample = None
+
+    def _measure(self) -> tuple[bool, float] | None:
+        output = self._query(
+            "/usr/bin/systemctl", "--user", "--no-pager", "show",
+            "--property=Id,LoadState,ActiveState,Result,ExecMainCode,ExecMainStatus,"
+            "ExecMainPID,ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic",
+            _GUARD_TIMER, _GUARD_SERVICE,
+        )
+        units = {}
+        for block in output.strip().split("\n\n"):
+            properties = dict(line.split("=", 1) for line in block.splitlines())
+            units[properties["Id"]] = properties
+        timer = units[_GUARD_TIMER]
+        now = time.monotonic()
+        if timer.get("LoadState") != "loaded":
+            return None
+        if timer.get("ActiveState") in {"inactive", "failed"}:
+            return False, now + _GUARD_CACHE_SECONDS
+        if timer.get("ActiveState") != "active":
+            return None
+
+        service = units[_GUARD_SERVICE]
+        if (service.get("LoadState") != "loaded" or service.get("Result") != "success"
+                or service.get("ExecMainCode") != "1" or service.get("ExecMainStatus") != "0"):
+            return None
+        started = int(service["ExecMainStartTimestampMonotonic"])
+        finished = int(service["ExecMainExitTimestampMonotonic"])
+        pid = int(service["ExecMainPID"])
+        expires = finished / 1_000_000 + _GUARD_RUN_MAX_AGE_SECONDS
+        if not (pid > 0 and 0 < started <= finished <= int(now * 1_000_000) and now < expires):
+            return None
+
+        # The installed script can report failures in JSON and still exit zero.
+        journal = self._query(
+            "/usr/bin/journalctl", "--user", "--boot", "--no-pager", "--output=json",
+            "--output-fields=MESSAGE", "--lines=8", f"_SYSTEMD_USER_UNIT={_GUARD_SERVICE}",
+            f"_PID={pid}",
+        )
+        for line in reversed(journal.splitlines()):
+            entry = json.loads(line)
+            if not started <= int(entry["__MONOTONIC_TIMESTAMP"]) <= int(time.monotonic() * 1_000_000):
+                continue
+            try:
+                report = json.loads(entry["MESSAGE"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(report, dict) and report.get("mode") == "guard":
+                if report.get("status") in ("healthy", "cooldown", "compacted"):
+                    return True, min(expires, now + _GUARD_CACHE_SECONDS)
+                return None
+        return None
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._child is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    self._child.kill()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+
+
 def _response_frame(response: dict) -> str:
     frame = json.dumps(response, separators=(",", ":")) + "\n"
     frame_size = len(frame.encode("utf-8"))
     if frame_size <= MAX_FRAME:
         return frame
+
+    status = response.get("status")
+    if isinstance(status, dict):
+        fitted_status = status.copy()
+        for optional in ("wsl_health", "wsl_disk"):
+            if optional in fitted_status:
+                del fitted_status[optional]
+                candidate = json.dumps({**response, "status": fitted_status}, separators=(",", ":")) + "\n"
+                if len(candidate.encode("utf-8")) <= MAX_FRAME:
+                    return candidate
 
     quotas = response.get("quotas")
     if quotas is not None:
@@ -466,7 +732,7 @@ def _response_frame(response: dict) -> str:
                 fitted = {**response, "quotas": {**quotas, "providers": providers}}
                 return json.dumps(fitted, separators=(",", ":")) + "\n"
 
-    return json.dumps({"version": VERSION, "id": response["id"],
+    return json.dumps({"version": VERSION, "id": response.get("id"),
                        "error": "Status response exceeds frame limit"}) + "\n"
 
 
@@ -510,6 +776,7 @@ def serve(watcher) -> int:
 
     thread = threading.Thread(target=reader, daemon=True)
     quota_refresher = QuotaRefresher()
+    guard_status = _GuardStatus()
     quotas_supported = None
     sequence = 0
     try:
@@ -530,6 +797,20 @@ def serve(watcher) -> int:
                 if op == "status":
                     with request_budget(watcher), contextlib.redirect_stdout(sys.stderr):
                         payload = watcher.status_payload()
+                        disk = _wsl_disk()
+                        health = {
+                            "ram_percent": _wsl_ram_percent(),
+                            "order7_blocks": _wsl_order7_blocks(),
+                            "guard_active": guard_status.snapshot(),
+                        }
+                    payload = payload.copy()
+                    payload.pop("wsl_disk", None)
+                    payload.pop("wsl_health", None)
+                    if disk is not None:
+                        payload["wsl_disk"] = disk
+                    health = {key: value for key, value in health.items() if value is not None}
+                    if health:
+                        payload["wsl_health"] = health
                     sequence += 1
                     response = {"version": VERSION, "id": request_id, "sequence": sequence,
                                 "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -562,12 +843,15 @@ def serve(watcher) -> int:
         # Prevent a second EOF signal from interrupting mandatory cleanup.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
-            quota_refresher.stop()
+            guard_status.close()
         finally:
-            with _children_lock:
-                remaining_children = list(_children)
-            for child in remaining_children:
-                reap(child)
+            try:
+                quota_refresher.stop()
+            finally:
+                with _children_lock:
+                    remaining_children = list(_children)
+                for child in remaining_children:
+                    reap(child)
         try:
             transport.write(json.dumps({"version": VERSION, "closed": True}) + "\n")
             transport.flush()

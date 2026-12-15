@@ -20,6 +20,111 @@ DIRECTORY = Path(__file__).resolve().parent
 BOOT_TICKS = '134362026865000000'
 
 
+class WslHealthTests(unittest.TestCase):
+    def test_ram_uses_mem_available_and_rejects_missing_or_invalid_counters(self):
+        for contents, expected in (
+            ('MemTotal: 104 kB\nMemFree: 1 kB\nMemAvailable: 80 kB\n', 23),
+            ('MemTotal: 100 kB\nMemAvailable: 100 kB', 0),
+            ('MemTotal: 100 kB\nMemAvailable: 0 kB', 100),
+            ('MemTotal: 100 kB\nMemFree: 20 kB', None),
+            ('MemTotal: 100 kB\nMemAvailable: 101 kB', None),
+            ('MemTotal: 0 kB\nMemAvailable: 0 kB', None),
+            ('MemTotal: 100 kB\nMemAvailable: -1 kB', None),
+            ('MemTotal: 100 kB\nMemAvailable: 2 MB', None),
+            ('MemTotal: 100 kB\nMemAvailable: 0 kB\nMemAvailable: 100 kB', None),
+        ):
+            with self.subTest(contents=contents), patch.object(Path, 'read_text', return_value=contents):
+                self.assertEqual(channel._wsl_ram_percent(), expected)
+
+    def test_buddyinfo_sums_blocks_from_order_seven_across_nodes_and_zones(self):
+        zone = 'Node 0, zone DMA32 90 80 70 60 50 40 30 2 3 4 5'
+        other = 'Node 12, zone Normal 90 80 70 60 50 40 30 1 0 0 3'
+        for contents, expected in (
+            (f'{zone}\n\n{other}\n', 18),
+            ('Node 0, zone Normal 90 80 70 60 50 40 30 0', 0),
+            ('', None),
+            ('Node 0, zone Normal 90 80 70 60 50 40 30', None),
+            (f'{zone}\n{other.rsplit(" ", 1)[0]}', None),
+            (f'{zone}\n{zone}', None),
+            (f'{zone}\nmalformed row', None),
+            (f'Node 0, zone Normal 0 0 0 0 0 0 0 {2**64}', None),
+        ):
+            with self.subTest(contents=contents), patch.object(Path, 'read_text', return_value=contents):
+                self.assertEqual(channel._wsl_order7_blocks(), expected)
+        with patch.object(Path, 'read_text', side_effect=PermissionError):
+            self.assertIsNone(channel._wsl_ram_percent())
+            self.assertIsNone(channel._wsl_order7_blocks())
+
+    def test_guard_requires_active_timer_and_a_fresh_confirmed_run(self):
+        timer = 'Id=buddyinfo-defrag-guard.timer\nLoadState=loaded\nActiveState=active'
+        service = (
+            'Id=buddyinfo-defrag-guard.service\nLoadState=loaded\nResult=success\n'
+            'ExecMainCode=1\nExecMainStatus=0\nExecMainPID=42\n'
+            'ExecMainStartTimestampMonotonic=879000000\nExecMainExitTimestampMonotonic=881000000'
+        )
+
+        def journal(status, timestamp='880000000'):
+            return json.dumps({
+                '__MONOTONIC_TIMESTAMP': timestamp,
+                'MESSAGE': json.dumps({'mode': 'guard', 'status': status}),
+            })
+
+        for timer_fields, service_fields, log, expected in (
+            (timer, service, journal('healthy'), (True, 1001.0)),
+            (timer, service, journal('compacted'), (True, 1001.0)),
+            (timer, service, journal('sudoers_missing'), None),
+            (timer, service, journal('healthy', '878999999'), None),
+            (timer, service, '', None),
+            (timer, service.replace('ExecMainStatus=0', 'ExecMainStatus=1'), '', None),
+            (timer, service.replace('881000000', '880000000'), '', None),
+            (timer.replace('State=active', 'State=inactive'), service, '', (False, 1035.0)),
+            (timer.replace('State=loaded', 'State=not-found'), service, '', None),
+        ):
+            probe = channel._GuardStatus()
+            with (
+                self.subTest(timer=timer_fields, service=service_fields, log=log),
+                patch.object(channel.time, 'monotonic', return_value=1000),
+                patch.object(probe, '_query', side_effect=[f'{timer_fields}\n\n{service_fields}', log]),
+            ):
+                probe._refresh()
+                self.assertEqual(probe._sample, expected)
+
+    def test_guard_snapshot_reuses_cache_and_never_returns_an_expired_result(self):
+        probe = channel._GuardStatus()
+        release = threading.Event()
+        now = 100.0
+        probe._sample = (False, 105.0)
+
+        def timed_out():
+            if not release.wait(3):
+                raise AssertionError('test did not release guard probe')
+            raise subprocess.TimeoutExpired('systemctl', 2)
+
+        with (
+            patch.object(channel.time, 'monotonic', side_effect=lambda: now),
+            patch.object(probe, '_measure', side_effect=timed_out) as measure,
+        ):
+            try:
+                self.assertIs(probe.snapshot(), False)
+                first_thread = probe._thread
+                now = 105.0
+                for _ in range(3):
+                    self.assertIsNone(probe.snapshot())
+                    self.assertIs(probe._thread, first_thread)
+            finally:
+                release.set()
+                probe._thread.join(timeout=3)
+            self.assertFalse(probe._thread.is_alive())
+            self.assertIsNone(probe._sample)
+            now = 129.0
+            self.assertIsNone(probe.snapshot())
+            measure.assert_called_once()
+            now = 130.0
+            self.assertIsNone(probe.snapshot())
+            probe._thread.join(timeout=3)
+            self.assertEqual(measure.call_count, 2)
+
+
 class StatusChannelTests(unittest.TestCase):
     def test_only_visible_quota_requests_authorize_qwen_refreshes(self):
         refresher = channel.QuotaRefresher(tools_dir=Path('/unused'))
@@ -47,13 +152,14 @@ class StatusChannelTests(unittest.TestCase):
                 self.assertIn('qwen', first['providers'])
                 self.assertEqual(popen.call_count, 1)
 
-                # Simulate the periodic timer with no new quota request.
+                # Simulate the periodic timer with no new quota request:
+                # Qwen does not re-run (opt-in), but preserves its valid reading.
                 for generation in (2, 3):
                     advance.put(False)
                     completed.get(timeout=3)
                     self.assertEqual(refresher._generation, generation)
                     self.assertIn('agy', refresher._providers)
-                    self.assertNotIn('qwen', refresher._providers)
+                    self.assertIn('qwen', refresher._providers)
                     self.assertEqual(popen.call_count, 1)
                 self.assertEqual(fetch.call_count, 13)
 
@@ -69,11 +175,175 @@ class StatusChannelTests(unittest.TestCase):
                 self.assertEqual(current['quota_generation'], 4)
                 self.assertIn('qwen', current['providers'])
                 self.assertEqual(popen.call_count, 2)
+                # Base providers are still fresh, so only Qwen ran in generation 4.
+                self.assertEqual(fetch.call_count, 14)
                 self.assertNotIn('qwen', refresher.snapshot(show_qwen=False)['providers'])
             finally:
                 refresher._stop.set()
                 advance.put(True)
                 refresher.stop()
+
+    def test_qwen_refresh_only_runs_qwen_when_base_is_fresh_and_expires_after_ttl(self):
+        clock = [100.0]
+        refresher = channel.QuotaRefresher(
+            tools_dir=Path('/unused'), refresh_interval=45.0, idle_pause=120.0,
+        )
+        completed = queue.Queue()
+        advance = queue.Queue()
+        started_calls = []
+
+        def wait_for_next_cycle(timeout):
+            completed.put(None)
+            return advance.get(timeout=3)
+
+        def fake_fetch(argv, timeout_s, stop_event, start):
+            name = channel._quota_fetcher_path(argv).name
+            started_calls.append(name)
+            if start is not None:
+                start(argv)
+            return f'{name}-gen'
+
+        with (
+            patch.object(channel.time, 'monotonic', side_effect=lambda: clock[0]),
+            patch.object(refresher._wake, 'wait', side_effect=wait_for_next_cycle),
+            patch.object(channel, '_run_quota_fetcher', side_effect=fake_fetch),
+            patch.object(channel.subprocess, 'Popen') as popen,
+        ):
+            try:
+                refresher.snapshot(show_qwen=False)
+                completed.get(timeout=3)
+                self.assertEqual(sorted(started_calls), [
+                    'fetch_agy_quota.py', 'fetch_claude_quota.py',
+                    'fetch_codex_quota.py', 'fetch_glm.sh',
+                ])
+                started_calls.clear()
+
+                # Enabling Qwen while base is fresh runs only Qwen (no double queries).
+                clock[0] = 105.0
+                refresher.snapshot(show_qwen=True)
+                advance.put(True)
+                completed.get(timeout=3)
+                self.assertEqual(started_calls, ['fetch_qwen_quota.py'])
+                self.assertEqual(popen.call_count, 1)
+                snap2 = refresher.snapshot(show_qwen=True)
+                self.assertEqual(snap2['quota_generation'], 2)
+                self.assertEqual(snap2['providers']['agy'], 'fetch_agy_quota.py-gen')
+                self.assertEqual(snap2['providers']['qwen'], 'fetch_qwen_quota.py-gen')
+                started_calls.clear()
+
+                # Polling before refresh_interval does not re-arm Qwen; automatic cycle at +45s keeps it.
+                clock[0] = 149.0
+                poll = refresher.snapshot(show_qwen=True)
+                self.assertEqual(poll['quota_generation'], 2)
+                self.assertFalse(refresher._qwen_requested)
+
+                clock[0] = 150.0
+                advance.put(False)
+                completed.get(timeout=3)
+                self.assertNotIn('fetch_qwen_quota.py', started_calls)
+                self.assertEqual(len(started_calls), 4)
+                self.assertEqual(popen.call_count, 1)
+                self.assertEqual(refresher._generation, 3)
+                self.assertEqual(refresher._providers['qwen'], 'fetch_qwen_quota.py-gen')
+                started_calls.clear()
+
+                # Automatic cycle after Qwen TTL expires (105 + 120 = 225) drops Qwen.
+                clock[0] = 226.0
+                advance.put(False)
+                completed.get(timeout=3)
+                self.assertNotIn('fetch_qwen_quota.py', started_calls)
+                self.assertEqual(popen.call_count, 1)
+                self.assertEqual(refresher._generation, 4)
+                self.assertNotIn('qwen', refresher._providers)
+                started_calls.clear()
+
+                # Re-enabling Qwen refreshes it; hiding it removes it and keeps it absent.
+                refresher.snapshot(show_qwen=True)
+                advance.put(True)
+                completed.get(timeout=3)
+                self.assertEqual(started_calls, ['fetch_qwen_quota.py'])
+                self.assertIn('qwen', refresher._providers)
+                started_calls.clear()
+
+                hidden = refresher.snapshot(show_qwen=False)
+                self.assertNotIn('qwen', hidden['providers'])
+                advance.put(False)
+                completed.get(timeout=3)
+                self.assertNotIn('fetch_qwen_quota.py', started_calls)
+                self.assertNotIn('qwen', refresher._providers)
+            finally:
+                refresher._stop.set()
+                advance.put(True)
+                refresher.stop()
+
+    def test_qwen_missing_fetcher_is_preserved_only_while_valid_and_enabled(self):
+        clock = [10.0]
+        with tempfile.TemporaryDirectory() as folder:
+            tools_dir = Path(folder)
+            (tools_dir / 'fetch_agy_quota.py').write_text("print('ok')\n", encoding='utf-8')
+            (tools_dir / 'fetch_codex_quota.py').write_text("print('ok')\n", encoding='utf-8')
+            (tools_dir / 'fetch_claude_quota.py').write_text("print('ok')\n", encoding='utf-8')
+            # fetch_glm.sh and fetch_qwen_quota.py are absent.
+
+            refresher = channel.QuotaRefresher(
+                tools_dir=tools_dir, refresh_interval=45.0, idle_pause=120.0,
+            )
+            completed = queue.Queue()
+            advance = queue.Queue()
+
+            def wait_for_next_cycle(timeout):
+                completed.put(None)
+                return advance.get(timeout=3)
+
+            with (
+                patch.object(channel.time, 'monotonic', side_effect=lambda: clock[0]),
+                patch.object(refresher._wake, 'wait', side_effect=wait_for_next_cycle),
+                patch.object(channel, '_run_quota_fetcher', return_value='ok\n'),
+            ):
+                try:
+                    refresher.snapshot(show_qwen=True)
+                    completed.get(timeout=3)
+                    snap1 = refresher.snapshot(show_qwen=True)
+                    self.assertIn('qwen', snap1['providers'])
+                    self.assertEqual(snap1['missing_fetchers'], ['glm', 'qwen'])
+
+                    clock[0] = 54.0
+                    snap1_poll = refresher.snapshot(show_qwen=True)
+                    self.assertEqual(snap1_poll['quota_generation'], 1)
+                    self.assertFalse(refresher._qwen_requested)
+
+                    clock[0] = 56.0
+                    advance.put(False)
+                    completed.get(timeout=3)
+                    self.assertEqual(refresher._generation, 2)
+                    self.assertIn('qwen', refresher._providers)
+                    self.assertEqual(refresher._missing_fetchers, ['glm', 'qwen'])
+
+                    clock[0] = 135.0
+                    advance.put(False)
+                    completed.get(timeout=3)
+                    self.assertEqual(refresher._generation, 3)
+                    self.assertNotIn('qwen', refresher._providers)
+                    self.assertEqual(refresher._missing_fetchers, ['glm'])
+                finally:
+                    refresher._stop.set()
+                    advance.put(True)
+                    refresher.stop()
+
+    def test_reap_quota_group_succeeds_when_empty_observed_at_grace_deadline(self):
+        child = unittest.mock.MagicMock()
+        child.pid = 4321
+        # Simulate monotonic clock passing SIGKILL deadline right before empty is observed.
+        monotonic_values = iter([100.0, 100.1, 100.4, 101.0, 101.5, 102.5])
+        with (
+            patch.object(channel.os, 'killpg'),
+            patch.object(channel.time, 'sleep'),
+            patch.object(channel.time, 'monotonic', side_effect=lambda: next(monotonic_values, 103.0)),
+            patch.object(channel, '_group_has_live_members', side_effect=[True, False, False]),
+        ):
+            channel._reap_quota_group(child)
+        child.wait.assert_called_once()
+        self.assertGreater(child.wait.call_args.kwargs['timeout'], 0)
 
     def test_disabling_qwen_before_popen_skips_the_fetcher(self):
         reached_path_check = threading.Event()
@@ -218,6 +488,11 @@ def arm_failure():
         script = f'''import sys,types,os,time,signal
 sys.path.insert(0,{str(helper_dir)!r})
 import status_channel as channel
+from unittest.mock import patch
+patch.object(os, 'statvfs', side_effect=OSError('no disk fixture')).start()
+patch.object(channel, '_wsl_ram_percent', return_value=None).start()
+patch.object(channel, '_wsl_order7_blocks', return_value=None).start()
+patch.object(channel._GuardStatus, '_measure', return_value=None).start()
 {setup}
 def payload():
 {body}
@@ -254,6 +529,93 @@ raise SystemExit(channel.serve(watcher))
         line = child.stdout.readline()
         self.assertTrue(line, 'channel closed without a final frame')
         return line
+
+    def test_status_reports_disk_with_df_rounding_and_survives_statvfs_failure(self):
+        setup = """
+disk = types.SimpleNamespace(f_blocks=100, f_bfree=70, f_bavail=59,
+                             f_bsize=4096, f_frsize=1024)
+def statvfs(path):
+    assert path == '/'
+    if not hasattr(disk, 'sampled'):
+        disk.sampled = True
+        return disk
+    raise OSError('statvfs failed')
+os.statvfs = statvfs
+"""
+        child = self.start("    return {'ok': True}", setup)
+        self.request(child)
+        self.assertEqual(self.response(child)['status'], {
+            'ok': True,
+            'wsl_disk': {
+                'total_bytes': 102400, 'available_bytes': 60416, 'used_percent': 34,
+            },
+        })
+        self.request(child, 2)
+        self.assertEqual(self.response(child)['status'], {'ok': True})
+
+    def test_oversized_status_frame_omits_optional_disk_data(self):
+        response = {'version': 1, 'id': 42, 'status': {'ok': True}}
+        original = channel._response_frame(response)
+        with patch.object(channel, 'MAX_FRAME', len(original.encode('utf-8'))):
+            self.assertEqual(channel._response_frame({
+                **response, 'status': {
+                    'ok': True, 'wsl_disk': {'total_bytes': 102400},
+                    'wsl_health': {'ram_percent': 55},
+                },
+            }), original)
+
+    def test_status_uses_current_health_and_discards_injected_sensor_data(self):
+        setup = """
+patch.object(channel, '_wsl_ram_percent', side_effect=[37, None]).start()
+patch.object(channel, '_wsl_order7_blocks', side_effect=[0, None]).start()
+patch.object(channel._GuardStatus, 'snapshot', side_effect=[False, None]).start()
+"""
+        child = self.start(
+            "    return {'ok': True, 'wsl_health': {'ram_percent': 99}, 'wsl_disk': {'used_percent': 99}}",
+            setup,
+        )
+        self.request(child)
+        self.assertEqual(self.response(child)['status'], {
+            'ok': True, 'wsl_health': {'ram_percent': 37, 'order7_blocks': 0, 'guard_active': False},
+        })
+        self.request(child, 2)
+        self.assertEqual(self.response(child)['status'], {'ok': True})
+
+    def test_in_flight_guard_probe_keeps_status_and_eof_responsive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pidfile = Path(folder) / 'guard_pid'
+            command = (
+                'import os, time; from pathlib import Path; '
+                f'Path({str(pidfile)!r}).write_text(str(os.getpid())); time.sleep(60)'
+            )
+            child = self.start("    return {'ok': True}", f"""
+real_popen = channel.subprocess.Popen
+def popen(arguments, **options):
+    assert arguments[0] == '/usr/bin/systemctl'
+    return real_popen([sys.executable, '-c', {command!r}], **options)
+channel.subprocess.Popen = popen
+guard = channel._GuardStatus()
+guard._measure = lambda: guard._query('/usr/bin/systemctl')
+channel._GuardStatus = lambda: guard
+""")
+            self.request(child)
+            self.assertEqual(self.response(child, timeout=1)['status'], {'ok': True})
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    pid = int(pidfile.read_text())
+                    break
+                except (FileNotFoundError, ValueError):
+                    pass
+                time.sleep(0.01)
+            else:
+                self.fail('guard probe did not start')
+            self.request(child, 2)
+            self.assertEqual(self.response(child, timeout=1)['status'], {'ok': True})
+            child.stdin.close()
+            self.assertTrue(self.response(child, timeout=1)['closed'])
+            self.assertEqual(child.wait(timeout=2), 0)
+            self.assertIn(self.process_state(pid), {b'Z', b'X'})
 
     def test_reuse_and_log_isolation_and_boot_marker(self):
         child=self.start("    print('maintenance log')\n    return {'pid':os.getpid(),'boot':watcher._STATUS_WINDOWS_BOOT_ID}")

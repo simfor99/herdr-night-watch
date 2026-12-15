@@ -6653,6 +6653,138 @@ fn media_info_row(
     (seek_action, toggle_clicked)
 }
 
+fn wsl_health_tooltip(
+    disk: Option<(u64, u64, u8)>,
+    health: crate::backend::WslHealth,
+    language: Language,
+) -> String {
+    const BYTES_PER_GIB: f64 = (1_u64 << 30) as f64;
+    let disk_line = match disk {
+        Some((total, available, used_percent)) => {
+            let total_gib = total as f64 / BYTES_PER_GIB;
+            let available_gib = available as f64 / BYTES_PER_GIB;
+            match language {
+                Language::German => format!(
+                    "Platte: {used_percent}% belegt · {available_gib:.1} GiB frei / {total_gib:.1} GiB gesamt"
+                ),
+                Language::English => format!(
+                    "Disk: {used_percent}% used · {available_gib:.1} GiB free / {total_gib:.1} GiB total"
+                ),
+            }
+        }
+        None => language
+            .text("Platte: nicht verfügbar", "Disk: unavailable")
+            .into(),
+    };
+    let ram_line = match health.ram_percent {
+        Some(ram) => match language {
+            Language::German => format!("RAM: {ram}% belegt"),
+            Language::English => format!("RAM: {ram}% used"),
+        },
+        None => language.text("RAM: unbekannt", "RAM: unknown").into(),
+    };
+    let frag_line = match health.order7_blocks {
+        Some(blocks) if blocks < 8 => match language {
+            Language::German => format!(
+                "Fragmentierung: {blocks} freie zusammenhängende Blöcke >=512 KiB (kritisch <8)"
+            ),
+            Language::English => format!(
+                "Fragmentation: {blocks} free contiguous blocks >=512 KiB (critical <8)"
+            ),
+        },
+        Some(blocks) => match language {
+            Language::German => {
+                format!("Fragmentierung: {blocks} freie zusammenhängende Blöcke >=512 KiB")
+            }
+            Language::English => {
+                format!("Fragmentation: {blocks} free contiguous blocks >=512 KiB")
+            }
+        },
+        None => language
+            .text(
+                "Fragmentierung: unbekannt (Blöcke >=512 KiB)",
+                "Fragmentation: unknown (blocks >=512 KiB)",
+            )
+            .into(),
+    };
+    let latency_line = match health.latency_ms {
+        Some(ms) => match language {
+            Language::German => format!("Verbindung: {ms} ms"),
+            Language::English => format!("Connection: {ms} ms"),
+        },
+        None => language
+            .text("Verbindung: unbekannt", "Connection: unknown")
+            .into(),
+    };
+    let guard_line = match health.guard_active {
+        Some(true) => language.text("Wächter: aktiv", "Guard: active"),
+        Some(false) => language.text("Wächter: inaktiv", "Guard: inactive"),
+        None => language.text("Wächter: unbekannt", "Guard: unknown"),
+    };
+    format!("{disk_line}\n{ram_line}\n{frag_line}\n{latency_line}\n{guard_line}")
+}
+
+fn wsl_disk_color(disk: Option<(u64, u64, u8)>) -> egui::Color32 {
+    match disk {
+        Some((_, _, used_percent)) if used_percent > 80 => PASTEL_RED,
+        Some((_, _, used_percent)) if used_percent > 70 => PASTEL_YELLOW,
+        Some(_) => PASTEL_GREEN,
+        None => egui::Color32::from_rgb(203, 213, 225),
+    }
+}
+
+fn paint_wsl_disk(
+    ui: &egui::Ui,
+    free_rect: egui::Rect,
+    clock_width: f32,
+    pill_gap: f32,
+    disk: Option<(u64, u64, u8)>,
+    health: crate::backend::WslHealth,
+    limits_expanded: bool,
+    language: Language,
+) -> (f32, Option<egui::Rect>) {
+    let fallback_start = (free_rect.center().x - clock_width / 2.0).max(free_rect.left());
+    if !limits_expanded || free_rect.width() <= 0.0 || free_rect.height() <= 0.0 {
+        return (fallback_start, None);
+    }
+    let labels = match disk {
+        Some((_, _, used_percent)) => [
+            format!("WSL {used_percent}%"),
+            format!("{used_percent}%"),
+        ],
+        None => ["WSL –".into(), "–".into()],
+    };
+    let tooltip = wsl_health_tooltip(disk, health, language);
+
+    let painter = ui.painter();
+    let color = wsl_disk_color(disk);
+    let fill_alpha = if disk.is_some() { 20 } else { 14 };
+    for label in labels {
+        let galley = painter.layout_no_wrap(label, egui::FontId::proportional(11.0), color);
+        let width = galley.size().x + 10.0;
+        let group_width = clock_width + pill_gap + width;
+        if group_width > free_rect.width() {
+            continue;
+        }
+        let group_start = (free_rect.center().x - group_width / 2.0).max(free_rect.left());
+        let left = group_start + clock_width + pill_gap;
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(left, free_rect.top()),
+            egui::vec2(width, free_rect.height()),
+        );
+        draw_media_panel(painter, rect, color, color, 10, fill_alpha, 48);
+        painter.galley(rect.center() - galley.size() / 2.0, galley, color);
+        ui.interact(
+            rect,
+            ui.make_persistent_id("sat_wsl_disk"),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(tooltip);
+        return (group_start, Some(rect));
+    }
+    (fallback_start, None)
+}
+
 fn render_quota_satellite_window(app: &mut LiveStatusApp, ctx: &egui::Context) {
     // Deterministic DPI backstop: when the nudge budget is exhausted and
     // the satellite still disagrees with its monitor, the viewport stays
@@ -7070,6 +7202,16 @@ fn render_quota_satellite_window(app: &mut LiveStatusApp, ctx: &egui::Context) {
                     user_toggled_settings = true;
                 }
 
+                let drag_handle_rect = egui::Rect::from_min_max(
+                    titlebar_rect.min,
+                    egui::pos2(gear_btn_rect.left() - 4.0, titlebar_rect.bottom()),
+                );
+                let drag_resp = ui.interact(
+                    drag_handle_rect,
+                    ui.make_persistent_id("sat_titlebar_drag_handle"),
+                    egui::Sense::drag(),
+                );
+
                 // Center: Circadian Date & Hourly-Rotating Time Pills (Music-Pill Style)
                 let (_year, month, day, weekday, hour, minute) = crate::quota::current_local_datetime();
                 let weekday_name = match weekday {
@@ -7121,9 +7263,25 @@ fn render_quota_satellite_window(app: &mut LiveStatusApp, ctx: &egui::Context) {
 
                 let left_edge = titlebar_rect.left() + 22.0 + title_galley.size().x + 8.0;
                 let right_edge = gear_btn_rect.left() - 8.0;
-                let pills_cx = (left_edge + right_edge) / 2.0;
-                let pills_start_x = pills_cx - total_pills_w / 2.0;
                 let pill_y = titlebar_rect.center().y - pill_h / 2.0;
+                let free_rect = egui::Rect::from_min_max(
+                    egui::pos2(left_edge, pill_y),
+                    egui::pos2(right_edge, pill_y + pill_h),
+                );
+                let (pills_start_x, _) = paint_wsl_disk(
+                    ui,
+                    free_rect,
+                    total_pills_w,
+                    pill_gap,
+                    crate::backend::wsl_disk(),
+                    crate::backend::wsl_health(),
+                    app.quota_open,
+                    language,
+                );
+                let pill_painter = &painter.with_clip_rect(egui::Rect::from_min_max(
+                    egui::pos2(left_edge - 3.0, titlebar_rect.top()),
+                    egui::pos2(right_edge + 3.0, titlebar_rect.bottom()),
+                ));
 
                 let date_pill_rect = egui::Rect::from_min_size(
                     egui::pos2(pills_start_x, pill_y),
@@ -7134,8 +7292,8 @@ fn render_quota_satellite_window(app: &mut LiveStatusApp, ctx: &egui::Context) {
                     egui::vec2(time_pill_w, pill_h),
                 );
 
-                draw_media_panel(painter, date_pill_rect, date_color, date_bg, 10, 36, 48);
-                painter.galley(
+                draw_media_panel(pill_painter, date_pill_rect, date_color, date_bg, 10, 36, 48);
+                pill_painter.galley(
                     egui::pos2(
                         date_pill_rect.center().x - date_galley.size().x / 2.0,
                         date_pill_rect.center().y - date_galley.size().y / 2.0,
@@ -7144,8 +7302,8 @@ fn render_quota_satellite_window(app: &mut LiveStatusApp, ctx: &egui::Context) {
                     date_color,
                 );
 
-                draw_media_panel(painter, time_pill_rect, time_color, time_bg, 10, 36, 48);
-                painter.galley(
+                draw_media_panel(pill_painter, time_pill_rect, time_color, time_bg, 10, 36, 48);
+                pill_painter.galley(
                     egui::pos2(
                         time_pill_rect.center().x - time_galley.size().x / 2.0,
                         time_pill_rect.center().y - time_galley.size().y / 2.0,
@@ -7154,16 +7312,6 @@ fn render_quota_satellite_window(app: &mut LiveStatusApp, ctx: &egui::Context) {
                     time_color,
                 );
 
-                // Titlebar Drag handle interaction (no redundant 0px badge):
-                let drag_handle_rect = egui::Rect::from_min_max(
-                    titlebar_rect.min,
-                    egui::pos2(gear_btn_rect.left() - 4.0, titlebar_rect.bottom()),
-                );
-                let drag_resp = ui.interact(
-                    drag_handle_rect,
-                    ui.make_persistent_id("sat_titlebar_drag_handle"),
-                    egui::Sense::drag(),
-                );
                 if drag_resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -10321,6 +10469,226 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wsl_disk_fits_limits_titlebar_and_centers_group_symmetrically() {
+        let context = egui::Context::default();
+        let gib = 1_u64 << 30;
+        let disk = Some((1007 * gib, 359 * gib, 59));
+        let disk_full = Some((1007 * gib, 0, 100));
+        let health = crate::backend::WslHealth {
+            ram_percent: Some(64),
+            order7_blocks: Some(12),
+            guard_active: Some(true),
+            latency_ms: Some(18),
+        };
+        let normal_logical_width = 582.0 / 1.5;
+        for (title, disk, width_px, expected) in [
+            ("LIMITS", disk_full, normal_logical_width, "WSL 100%"),
+            ("OPTIONEN & LIMITS", disk, normal_logical_width, "59%"),
+            ("OPTIONS & LIMITS", None, normal_logical_width, "WSL –"),
+            ("LIMITS", disk, 315.0, "59%"),
+        ] {
+            let output = context.run_ui(egui::RawInput::default(), |ui| {
+                let width = |text: &str, font| {
+                    ui.painter()
+                        .layout_no_wrap(text.into(), font, egui::Color32::WHITE)
+                        .size()
+                        .x
+                };
+                let clock_font = egui::FontId::monospace(10.0);
+                let left = 22.0 + width(title, egui::FontId::proportional(12.0)) + 8.0;
+                let clock_width =
+                    width("Mo, 14.12.", clock_font.clone()) + width("15:03", clock_font) + 25.0;
+                let controls_left = width_px - (5.0 + 18.0 + 4.0 + 20.0 + 4.0 + 20.0);
+                let right = controls_left - 8.0;
+                let free_rect = egui::Rect::from_min_max(
+                    egui::pos2(left, 4.5),
+                    egui::pos2(right, 21.5),
+                );
+                let (pills_start_x, disk_rect) = paint_wsl_disk(
+                    ui,
+                    free_rect,
+                    clock_width,
+                    5.0,
+                    disk,
+                    health,
+                    true,
+                    Language::German,
+                );
+                let rect = disk_rect.expect("WSL must fit beside the clock");
+                assert!(free_rect.contains_rect(rect));
+                assert!(pills_start_x >= left - 0.01);
+                assert!(pills_start_x + clock_width + 5.0 <= rect.left() + 0.01);
+                assert!(rect.right() <= right + 0.01);
+                let left_margin = pills_start_x - left;
+                let right_margin = right - rect.right();
+                assert!(
+                    (left_margin - right_margin).abs() < 0.5,
+                    "group not centered for {title} at {width_px}: left_margin={left_margin}, right_margin={right_margin}"
+                );
+            });
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Text(text) if text.galley.text() == expected
+            )));
+        }
+    }
+
+    #[test]
+    fn wsl_disk_traffic_light_colors_and_boundaries() {
+        let gib = 1_u64 << 30;
+        let neutral = egui::Color32::from_rgb(203, 213, 225);
+        for (pct, expected_color) in [
+            (Some(0), PASTEL_GREEN),
+            (Some(70), PASTEL_GREEN),
+            (Some(71), PASTEL_YELLOW),
+            (Some(80), PASTEL_YELLOW),
+            (Some(81), PASTEL_RED),
+            (Some(100), PASTEL_RED),
+            (None, neutral),
+        ] {
+            let disk = pct.map(|p| (100 * gib, (100 - p as u64) * gib, p));
+            assert_eq!(wsl_disk_color(disk), expected_color, "pct={pct:?}");
+        }
+
+        let context = egui::Context::default();
+        let health = crate::backend::WslHealth::default();
+        for (pct, expected_color, expected_fill_alpha) in [
+            (Some(66), PASTEL_GREEN, 20_u8),
+            (Some(71), PASTEL_YELLOW, 20_u8),
+            (Some(81), PASTEL_RED, 20_u8),
+            (None, neutral, 14_u8),
+        ] {
+            let disk = pct.map(|p| (100 * gib, (100 - p as u64) * gib, p));
+            let expected_label = pct.map_or_else(|| "WSL –".to_string(), |p| format!("WSL {p}%"));
+            let output = context.run_ui(egui::RawInput::default(), |ui| {
+                let free_rect = egui::Rect::from_min_max(
+                    egui::pos2(70.0, 4.5),
+                    egui::pos2(310.0, 21.5),
+                );
+                let (_, rect) = paint_wsl_disk(
+                    ui,
+                    free_rect,
+                    110.0,
+                    5.0,
+                    disk,
+                    health,
+                    true,
+                    Language::German,
+                );
+                assert!(rect.is_some());
+            });
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Text(text)
+                    if text.galley.text() == expected_label
+                        && text.galley.job.sections.first().is_some_and(|s| s.format.color == expected_color)
+            )));
+            let expected_fill = egui::Color32::from_rgba_unmultiplied(
+                expected_color.r(),
+                expected_color.g(),
+                expected_color.b(),
+                expected_fill_alpha,
+            );
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Rect(rect_shape) if rect_shape.fill == expected_fill
+            )));
+        }
+    }
+
+    #[test]
+    fn wsl_disk_hidden_when_limits_collapsed_and_tiny_widths_do_not_collide() {
+        let context = egui::Context::default();
+        let gib = 1_u64 << 30;
+        let disk = Some((1007 * gib, 359 * gib, 59));
+        let health = crate::backend::WslHealth::default();
+
+        // Collapsed state: no WSL surface, no hover, clock centered in free space.
+        let collapsed = context.run_ui(egui::RawInput::default(), |ui| {
+            let free_rect = egui::Rect::from_min_max(egui::pos2(70.0, 4.5), egui::pos2(309.0, 21.5));
+            let clock_width = 110.0;
+            let (pills_start_x, disk_rect) =
+                paint_wsl_disk(ui, free_rect, clock_width, 5.0, disk, health, false, Language::German);
+            assert_eq!(disk_rect, None);
+            assert!((pills_start_x - (free_rect.center().x - clock_width / 2.0)).abs() < 0.01);
+            assert!(ui
+                .ctx()
+                .read_response(ui.make_persistent_id("sat_wsl_disk"))
+                .is_none());
+        });
+        assert!(!collapsed.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text().contains("WSL")
+        )));
+
+        // Impossible width (260pt): hides cleanly without overflowing or colliding.
+        let tiny = context.run_ui(egui::RawInput::default(), |ui| {
+            let width = |text: &str, font| {
+                ui.painter()
+                    .layout_no_wrap(text.into(), font, egui::Color32::WHITE)
+                    .size()
+                    .x
+            };
+            let clock_font = egui::FontId::monospace(10.0);
+            let left = 22.0 + width("LIMITS", egui::FontId::proportional(12.0)) + 8.0;
+            let clock_width =
+                width("Mo, 14.12.", clock_font.clone()) + width("15:03", clock_font) + 25.0;
+            let right = 260.0 - (5.0 + 18.0 + 4.0 + 20.0 + 4.0 + 20.0) - 8.0;
+            let free_rect = egui::Rect::from_min_max(
+                egui::pos2(left, 4.5),
+                egui::pos2(right, 21.5),
+            );
+            let (_, disk_rect) =
+                paint_wsl_disk(ui, free_rect, clock_width, 5.0, disk, health, true, Language::German);
+            assert_eq!(disk_rect, None);
+        });
+        assert!(!tiny.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Text(text)
+                if text.galley.text().contains("WSL") || text.galley.text().contains('%')
+        )));
+    }
+
+    #[test]
+    fn wsl_health_tooltip_formats_bilingual_and_critical_fragmentation() {
+        let gib = 1_u64 << 30;
+        let disk = Some((100 * gib, 41 * gib, 59));
+        let critical = crate::backend::WslHealth {
+            ram_percent: Some(72),
+            order7_blocks: Some(5),
+            guard_active: Some(true),
+            latency_ms: Some(14),
+        };
+        let de = wsl_health_tooltip(disk, critical, Language::German);
+        assert!(de.contains("59% belegt"));
+        assert!(de.contains("41.0 GiB frei / 100.0 GiB gesamt"));
+        assert!(de.contains("RAM: 72% belegt"));
+        assert!(de.contains("5 freie zusammenhängende Blöcke >=512 KiB (kritisch <8)"));
+        assert!(de.contains("Verbindung: 14 ms"));
+        assert!(de.contains("Wächter: aktiv"));
+
+        let en = wsl_health_tooltip(disk, critical, Language::English);
+        assert!(en.contains("59% used"));
+        assert!(en.contains("41.0 GiB free / 100.0 GiB total"));
+        assert!(en.contains("RAM: 72% used"));
+        assert!(en.contains("5 free contiguous blocks >=512 KiB (critical <8)"));
+        assert!(en.contains("Connection: 14 ms"));
+        assert!(en.contains("Guard: active"));
+
+        let healthy = crate::backend::WslHealth {
+            ram_percent: None,
+            order7_blocks: Some(8),
+            guard_active: Some(false),
+            latency_ms: None,
+        };
+        let de_ok = wsl_health_tooltip(None, healthy, Language::German);
+        assert!(de_ok.contains("Platte: nicht verfügbar"));
+        assert!(de_ok.contains("RAM: unbekannt"));
+        assert!(de_ok.contains("8 freie zusammenhängende Blöcke >=512 KiB"));
+        assert!(!de_ok.contains("kritisch"));
+        assert!(de_ok.contains("Verbindung: unbekannt"));
+        assert!(de_ok.contains("Wächter: inaktiv"));
     }
 
     #[test]

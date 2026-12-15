@@ -75,6 +75,8 @@ On x86_64, CPU temperature is optional. Night Watch reads an existing session ma
 
 The AI limits dock reads quota snapshots through the persistent WSL status channel. The channel refreshes the samples in the background so status requests can continue. Older status helpers that explicitly report the quota operation as unsupported trigger the legacy quota queries.
 
+When the AI limits dock is expanded, its titlebar shows a compact `WSL <percent>%` disk pill beside the date and time (`<percent>%` in tighter layouts, `WSL –` or `–` when unavailable, and hidden when collapsed or if space is too narrow). Thresholds are green up to 70% disk usage, pastel yellow above 70%, and pastel red above 80% (neutral gray when unavailable). Hovering shows WSL disk usage (`GiB free / GiB total`), WSL RAM usage, free contiguous memory blocks of at least 512 KiB (marked critical below 8), status-channel round-trip latency in ms, and whether `buddyinfo-defrag-guard.timer` has a recent confirmed run. Missing or invalid readings appear as unknown/unavailable without blocking status, cached WSL disk and health samples expire after 90 seconds, and all readings piggyback on the existing persistent status channel without opening a new WSL connection.
+
 The small upper-right control hood opens the last 30 completion actions and cycles the window between normal, always-on-top, and always-in-background modes. Its glass surfaces use a subtle top reflection to keep the dashboard calm but tactile. The tray menu lets you choose window opacity from 100% down to 10%.
 
 ### Spotify, Tidal and other media players
