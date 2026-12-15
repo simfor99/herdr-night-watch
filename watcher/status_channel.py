@@ -105,7 +105,7 @@ def _quota_tools_dir() -> Path:
 
 
 def _resolve_fetcher_script(tools_dir: Path, filename: str) -> Path:
-    candidate = tools_dir / filename
+    candidate = Path(os.path.abspath(tools_dir / filename))
     if candidate.is_file():
         return candidate
     sibling = Path(__file__).resolve().parent / filename
@@ -211,9 +211,15 @@ def _run_quota_fetcher(
 ) -> str | None:
     if stop_event.is_set():
         return None
-    if not _quota_fetcher_path(arguments).is_file():
+    script_path = _quota_fetcher_path(arguments)
+    if not script_path.is_file():
         return None
-    wrapper = "import os,signal,sys;signal.pthread_sigmask(signal.SIG_SETMASK,[]);os.execvp(sys.argv[1],sys.argv[1:])"
+    resolved_script = os.path.abspath(script_path)
+    if arguments[0] == sys.executable and len(arguments) > 1:
+        arguments = [arguments[0], resolved_script, *arguments[2:]]
+    else:
+        arguments = [resolved_script, *arguments[1:]]
+    wrapper = "import os,signal,sys;signal.pthread_sigmask(signal.SIG_SETMASK,[]);os.execv(sys.argv[1],sys.argv[1:])"
     try:
         child = (start or subprocess.Popen)(
             [sys.executable, "-c", wrapper, *arguments],
@@ -304,6 +310,16 @@ class QuotaRefresher:
             and now - self._qwen_fetched_monotonic < self._qwen_ttl()
         )
 
+    def _clear_qwen_cache_locked(self) -> None:
+        self._qwen_value = None
+        self._qwen_missing = False
+        self._qwen_value_activation = None
+        self._qwen_fetched_monotonic = None
+        if self._providers is not None:
+            self._providers.pop("qwen", None)
+        if "qwen" in self._missing_fetchers:
+            self._missing_fetchers.remove("qwen")
+
     def snapshot(self, *, show_qwen: bool) -> dict:
         now = time.monotonic()
         with self._lock:
@@ -314,19 +330,14 @@ class QuotaRefresher:
                 self._show_qwen = show_qwen
                 self._qwen_activation += 1
                 self._qwen_requested = False
-                self._qwen_value = None
-                self._qwen_missing = False
-                self._qwen_value_activation = None
-                self._qwen_fetched_monotonic = None
-                if self._providers is not None:
-                    self._providers.pop("qwen", None)
-                if "qwen" in self._missing_fetchers:
-                    self._missing_fetchers.remove("qwen")
+                self._clear_qwen_cache_locked()
             base_stale = (
                 self._base_fetched_monotonic is not None
                 and now - self._base_fetched_monotonic >= self._refresh_interval
             )
             qwen_valid = self._has_valid_qwen_locked(now)
+            if not qwen_valid:
+                self._clear_qwen_cache_locked()
             qwen_stale = (
                 self._qwen_fetched_monotonic is not None
                 and now - self._qwen_fetched_monotonic >= self._refresh_interval

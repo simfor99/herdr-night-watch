@@ -1594,6 +1594,7 @@ struct LiveStatusApp {
     language: Language,
     status: WatchStatus,
     status_available: bool,
+    status_response_received: bool,
     status_rx: Receiver<Result<WatchStatus, String>>,
     status_tx: Sender<Result<WatchStatus, String>>,
     action_rx: Receiver<Result<NightAction, String>>,
@@ -1833,6 +1834,7 @@ impl LiveStatusApp {
                 warning_seconds: 300,
             },
             status_available: false,
+            status_response_received: false,
             status_rx,
             status_tx,
             action_rx,
@@ -2192,6 +2194,7 @@ impl LiveStatusApp {
     fn collect_results(&mut self) {
         while let Ok(result) = self.status_rx.try_recv() {
             self.checking = false;
+            self.status_response_received = true;
             match result {
                 Ok(status) => {
                     let warning_seconds = backend::warning_seconds(&status);
@@ -2761,6 +2764,7 @@ impl eframe::App for LiveStatusApp {
                             kpi_panel(
                                 ui,
                                 self.status_available,
+                                self.status_response_received,
                                 agents,
                                 self.fourth_tile_mode,
                                 self.language,
@@ -5895,19 +5899,38 @@ fn kpi_channel_disrupted_tooltip(language: Language) -> &'static str {
     language.text("Es wird keine Zahl geschätzt.", "No number will be guessed.")
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KpiChannelState {
+    Loading,
+    Available,
+    Disrupted,
+}
+
+fn kpi_channel_state(status_available: bool, status_response_received: bool) -> KpiChannelState {
+    if status_available {
+        KpiChannelState::Available
+    } else if status_response_received {
+        KpiChannelState::Disrupted
+    } else {
+        KpiChannelState::Loading
+    }
+}
+
 fn kpi_panel(
     ui: &mut egui::Ui,
     status_available: bool,
+    status_response_received: bool,
     agents: &AgentSummary,
     fourth_tile_mode: FourthTileMode,
     language: Language,
 ) -> egui::Response {
+    let channel_state = kpi_channel_state(status_available, status_response_received);
     let panel = glassy_frame(ui).show(ui, |ui| {
         // Keep the KPI card geometrically stable across
         // languages; English labels are fitted inside
         // the German-sized card instead of widening it.
         ui.set_width(KPI_PANEL_WIDTH - 24.0);
-        if status_available && agents.available {
+        if channel_state == KpiChannelState::Available && agents.available {
             let old_spacing = ui.spacing().item_spacing.x;
             ui.spacing_mut().item_spacing.x = 4.0;
             let fourth = fourth_tile_for_mode(&agents.attention, agents.done, fourth_tile_mode);
@@ -5981,7 +6004,7 @@ fn kpi_panel(
                 egui::Sense::hover(),
             );
             let _ = kpi_hover.on_hover_text(lines.join("\n"));
-        } else if status_available {
+        } else if channel_state == KpiChannelState::Available {
             ui.colored_label(
                 YELLOW,
                 language.text(
@@ -5995,6 +6018,15 @@ fn kpi_panel(
                     "No number will be guessed.",
                 ))
                 .color(GRAY),
+            );
+        } else if channel_state == KpiChannelState::Loading {
+            ui.colored_label(
+                TEXT,
+                language.text("Status wird geladen …", "Loading status …"),
+            );
+            ui.label(
+                egui::RichText::new(language.text("Stopp verfügbar", "Stop available"))
+                    .color(GRAY),
             );
         } else {
             // The status channel itself is disrupted
@@ -12060,6 +12092,7 @@ mod tests {
                     panel_rect = kpi_panel(
                         ui,
                         status_available,
+                        true,
                         agents,
                         FourthTileMode::ManagersOnly,
                         language,
@@ -12117,6 +12150,91 @@ mod tests {
                 assert!(
                     bounds.right() <= disrupted_rect.right() + 0.01,
                     "Disrupted KPI line overflowed card width: {text:?} {bounds:?} vs {disrupted_rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kpi_panel_initial_loading_is_neutral_and_fits_fixed_width_and_height_in_both_languages() {
+        assert_eq!(kpi_channel_state(false, false), KpiChannelState::Loading);
+        assert_eq!(kpi_channel_state(true, true), KpiChannelState::Available);
+        assert_eq!(kpi_channel_state(false, true), KpiChannelState::Disrupted);
+
+        let available_agents = AgentSummary {
+            available: true,
+            total: 4,
+            working: 2,
+            idle: 1,
+            done: 1,
+            ..Default::default()
+        };
+        let unavailable_agents = AgentSummary::default();
+
+        for (language, expected_loading) in [
+            (Language::German, ["Status wird geladen …", "Stopp verfügbar"]),
+            (Language::English, ["Loading status …", "Stop available"]),
+        ] {
+            let render = |status_available: bool, status_response_received: bool, agents: &AgentSummary| {
+                let context = egui::Context::default();
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 200.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut panel_rect = egui::Rect::NOTHING;
+                let output = context.run_ui(input, |ui| {
+                    panel_rect = kpi_panel(
+                        ui,
+                        status_available,
+                        status_response_received,
+                        agents,
+                        FourthTileMode::ManagersOnly,
+                        language,
+                    )
+                    .rect;
+                });
+                let texts: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) => Some((
+                            text.galley.text().to_owned(),
+                            text.galley.rows.len(),
+                            text.visual_bounding_rect(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                (panel_rect, texts)
+            };
+
+            let (available_rect, _) = render(true, true, &available_agents);
+            let (loading_rect, loading_texts) = render(false, false, &unavailable_agents);
+
+            let expected_outer_width = KPI_PANEL_WIDTH + 2.0;
+            assert!(
+                (loading_rect.width() - expected_outer_width).abs() < 0.5,
+                "Loading KPI card outer width drifted for {language:?}: {loading_rect:?} (expected {expected_outer_width})"
+            );
+            assert!(
+                (loading_rect.width() - available_rect.width()).abs() < 0.01,
+                "Loading KPI card width differed from normal KPI card for {language:?}: loading={loading_rect:?}, available={available_rect:?}"
+            );
+            assert!(
+                loading_rect.height() <= available_rect.height() + 0.5,
+                "Loading KPI card grew taller than normal KPI card for {language:?}: loading={loading_rect:?}, available={available_rect:?}"
+            );
+
+            let loading_lines: Vec<&str> = loading_texts.iter().map(|t| t.0.as_str()).collect();
+            assert_eq!(loading_lines, expected_loading);
+            for (text, rows, bounds) in &loading_texts {
+                assert_eq!(*rows, 1, "Loading KPI line wrapped unexpectedly: {text:?}");
+                assert!(
+                    bounds.right() <= loading_rect.right() + 0.01,
+                    "Loading KPI line overflowed card width: {text:?} {bounds:?} vs {loading_rect:?}"
                 );
             }
         }

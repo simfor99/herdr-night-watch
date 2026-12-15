@@ -333,17 +333,177 @@ class StatusChannelTests(unittest.TestCase):
     def test_reap_quota_group_succeeds_when_empty_observed_at_grace_deadline(self):
         child = unittest.mock.MagicMock()
         child.pid = 4321
-        # Simulate monotonic clock passing SIGKILL deadline right before empty is observed.
-        monotonic_values = iter([100.0, 100.1, 100.4, 101.0, 101.5, 102.5])
+        # Simulate SIGTERM grace expiring with live members, then monotonic clock
+        # reaching the SIGKILL grace deadline right before empty is observed.
+        monotonic_values = iter([100.0, 100.1, 100.4, 100.5, 101.0, 101.5])
         with (
-            patch.object(channel.os, 'killpg'),
+            patch.object(channel.os, 'killpg') as killpg,
             patch.object(channel.time, 'sleep'),
-            patch.object(channel.time, 'monotonic', side_effect=lambda: next(monotonic_values, 103.0)),
-            patch.object(channel, '_group_has_live_members', side_effect=[True, False, False]),
+            patch.object(channel.time, 'monotonic', side_effect=monotonic_values),
+            patch.object(
+                channel,
+                '_group_has_live_members',
+                side_effect=[True, True, True, False, False],
+            ) as live_members,
         ):
             channel._reap_quota_group(child)
+        self.assertEqual(killpg.call_args_list, [
+            call(4321, signal.SIGTERM),
+            call(4321, signal.SIGKILL),
+            call(4321, signal.SIGKILL),
+        ])
+        self.assertEqual(live_members.call_args_list, [call(4321)] * 5)
+        self.assertIsNone(next(monotonic_values, None))
         child.wait.assert_called_once()
         self.assertGreater(child.wait.call_args.kwargs['timeout'], 0)
+
+    def test_relative_tools_dir_executes_shell_script_without_path_lookup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder) / 'cwd'
+            path_dir = Path(folder) / 'path_bin'
+            cwd.mkdir()
+            path_dir.mkdir()
+            cwd_script = cwd / 'fetch_glm.sh'
+            cwd_script.write_text('#!/bin/sh\necho from-cwd\n', encoding='utf-8')
+            cwd_script.chmod(0o755)
+            path_script = path_dir / 'fetch_glm.sh'
+            path_script.write_text('#!/bin/sh\necho from-path\n', encoding='utf-8')
+            path_script.chmod(0o755)
+
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(cwd)
+                with patch.dict(os.environ, {'PATH': f'{path_dir}{os.pathsep}{os.environ.get("PATH", "")}'}):
+                    resolved = channel._resolve_fetcher_script(Path('.'), 'fetch_glm.sh')
+                    self.assertTrue(resolved.is_absolute())
+                    self.assertEqual(resolved, Path(os.path.abspath(cwd_script)))
+
+                    specs = dict((name, argv) for name, argv, _ in channel._quota_fetcher_specs(Path('.'), show_qwen=False))
+                    self.assertEqual(specs['glm'], [str(resolved)])
+                    self.assertTrue(os.path.isabs(specs['glm'][0]))
+
+                    # Even a bare relative script name must execute CWD's file, never PATH's.
+                    self.assertEqual(
+                        channel._run_quota_fetcher(['fetch_glm.sh'], 5.0, threading.Event()),
+                        'from-cwd\n',
+                    )
+                    self.assertEqual(
+                        channel._run_quota_fetcher(specs['glm'], 5.0, threading.Event()),
+                        'from-cwd\n',
+                    )
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_expired_qwen_is_omitted_from_snapshot_and_missing_fetchers_during_base_refresh(self):
+        for qwen_present in (True, False):
+            with self.subTest(qwen_present=qwen_present), tempfile.TemporaryDirectory() as folder:
+                tools_dir = Path(folder)
+                (tools_dir / 'fetch_agy_quota.py').write_text("print('ok')\n", encoding='utf-8')
+                (tools_dir / 'fetch_codex_quota.py').write_text("print('ok')\n", encoding='utf-8')
+                (tools_dir / 'fetch_claude_quota.py').write_text("print('ok')\n", encoding='utf-8')
+                if qwen_present:
+                    (tools_dir / 'fetch_qwen_quota.py').write_text("print('ok')\n", encoding='utf-8')
+
+                clock = [10.0]
+                refresher = channel.QuotaRefresher(
+                    tools_dir=tools_dir, refresh_interval=45.0, idle_pause=120.0,
+                )
+                completed = queue.Queue()
+                advance = queue.Queue()
+                base_started = threading.Event()
+                release_base = threading.Event()
+                block_base = [False]
+                qwen_round = [0]
+                started_calls = []
+
+                def wait_for_next_cycle(timeout):
+                    completed.put(None)
+                    return advance.get(timeout=3)
+
+                def fake_fetch(argv, timeout_s, stop_event, start):
+                    script_path = channel._quota_fetcher_path(argv)
+                    name = script_path.name
+                    started_calls.append(name)
+                    if not script_path.is_file():
+                        return None
+                    if name == 'fetch_agy_quota.py' and block_base[0]:
+                        base_started.set()
+                        if not release_base.wait(timeout=3):
+                            raise AssertionError('base refresh was not released')
+                    if name == 'fetch_qwen_quota.py':
+                        qwen_round[0] += 1
+                        return f'qwen-gen-{qwen_round[0]}\n'
+                    return f'{name}-ok\n'
+
+                with (
+                    patch.object(
+                        channel,
+                        '_resolve_fetcher_script',
+                        side_effect=lambda folder, name: Path(os.path.abspath(folder / name)),
+                    ),
+                    patch.object(channel.time, 'monotonic', side_effect=lambda: clock[0]),
+                    patch.object(refresher._wake, 'wait', side_effect=wait_for_next_cycle),
+                    patch.object(channel, '_run_quota_fetcher', side_effect=fake_fetch),
+                ):
+                    try:
+                        refresher.snapshot(show_qwen=True)
+                        completed.get(timeout=3)
+                        snap1 = refresher.snapshot(show_qwen=True)
+                        self.assertEqual(snap1['quota_generation'], 1)
+                        self.assertIn('qwen', snap1['providers'])
+                        if qwen_present:
+                            self.assertEqual(snap1['providers']['qwen'], 'qwen-gen-1\n')
+                            self.assertEqual(snap1['missing_fetchers'], ['glm'])
+                        else:
+                            self.assertIsNone(snap1['providers']['qwen'])
+                            self.assertEqual(snap1['missing_fetchers'], ['glm', 'qwen'])
+
+                        # Keep session active without re-arming Qwen (< refresh_interval).
+                        clock[0] = 50.0
+                        refresher.snapshot(show_qwen=True)
+                        started_calls.clear()
+
+                        # Advance past Qwen TTL (10 + 120 = 130) and start a base-only refresh.
+                        clock[0] = 135.0
+                        block_base[0] = True
+                        advance.put(False)
+                        self.assertTrue(base_started.wait(timeout=3))
+
+                        during_base = refresher.snapshot(show_qwen=True)
+                        self.assertTrue(during_base['in_flight'])
+                        self.assertEqual(during_base['quota_generation'], 1)
+                        self.assertNotIn('qwen', during_base['providers'])
+                        self.assertEqual(during_base['missing_fetchers'], ['glm'])
+                        self.assertTrue(refresher._qwen_requested)
+                        self.assertTrue(refresher._wake.is_set())
+
+                        block_base[0] = False
+                        release_base.set()
+                        completed.get(timeout=3)
+                        self.assertEqual(refresher._generation, 2)
+                        self.assertNotIn('qwen', refresher._providers)
+                        self.assertEqual(refresher._missing_fetchers, ['glm'])
+                        self.assertTrue(refresher._qwen_requested)
+                        started_calls.clear()
+
+                        # Next cycle runs Qwen only and restores current data / missing status.
+                        advance.put(True)
+                        completed.get(timeout=3)
+                        self.assertEqual(started_calls, ['fetch_qwen_quota.py'])
+                        snap3 = refresher.snapshot(show_qwen=True)
+                        self.assertEqual(snap3['quota_generation'], 3)
+                        self.assertFalse(refresher._qwen_requested)
+                        if qwen_present:
+                            self.assertEqual(snap3['providers']['qwen'], 'qwen-gen-2\n')
+                            self.assertEqual(snap3['missing_fetchers'], ['glm'])
+                        else:
+                            self.assertIsNone(snap3['providers']['qwen'])
+                            self.assertEqual(snap3['missing_fetchers'], ['glm', 'qwen'])
+                    finally:
+                        release_base.set()
+                        refresher._stop.set()
+                        advance.put(True)
+                        refresher.stop()
 
     def test_disabling_qwen_before_popen_skips_the_fetcher(self):
         reached_path_check = threading.Event()

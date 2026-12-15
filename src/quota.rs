@@ -3275,6 +3275,14 @@ pub fn apply_codex_fetch_output(snapshot: &mut QuotaSnapshot, stdout: Option<&st
 }
 
 pub fn update_snapshot_with_claude_json(snapshot: &mut QuotaSnapshot, json_str: &str) {
+    update_snapshot_with_claude_json_at(snapshot, json_str, current_utc_epoch());
+}
+
+fn update_snapshot_with_claude_json_at(
+    snapshot: &mut QuotaSnapshot,
+    json_str: &str,
+    now_epoch: i64,
+) {
     let value = serde_json::from_str::<serde_json::Value>(json_str).ok();
     let claude = snapshot
         .providers
@@ -3290,7 +3298,6 @@ pub fn update_snapshot_with_claude_json(snapshot: &mut QuotaSnapshot, json_str: 
     claude.week_reset = None;
     claude.week_reset_epoch = None;
 
-    let now_epoch = current_utc_epoch();
     for (key, percent, reset, reset_epoch) in [
         (
             "five_hour",
@@ -3308,17 +3315,17 @@ pub fn update_snapshot_with_claude_json(snapshot: &mut QuotaSnapshot, json_str: 
         let Some(window) = value.as_ref().and_then(|value| value.get(key)) else {
             continue;
         };
+        let raw_epoch = window.get("resets_at").and_then(serde_json::Value::as_i64);
+        if raw_epoch.is_some_and(|epoch| epoch <= now_epoch) {
+            continue;
+        }
         *percent = window
             .get("used_percentage")
             .and_then(serde_json::Value::as_f64)
             .filter(|used| (0.0..=100.0).contains(used))
             .map(|used| (100.0 - used.round()).clamp(0.0, 100.0) as u8);
-        let valid_epoch = window
-            .get("resets_at")
-            .and_then(serde_json::Value::as_i64)
-            .filter(|epoch| *epoch > now_epoch);
-        *reset_epoch = valid_epoch;
-        *reset = valid_epoch.map(|epoch| codex_reset_epoch_to_local(epoch, key));
+        *reset_epoch = raw_epoch;
+        *reset = raw_epoch.map(|epoch| codex_reset_epoch_to_local(epoch, key));
     }
     claude.is_throttled = claude.week_percent == Some(0) || claude.five_hour_percent == Some(0);
     snapshot.has_throttle = snapshot.alarm_throttle();
@@ -7064,6 +7071,60 @@ mod track56_pool_pacing_tests {
                 .unwrap()
                 .is_throttled
         );
+        assert!(!snapshot.has_throttle);
+    }
+
+    #[test]
+    fn expired_claude_zero_percent_window_does_not_rethrottle_when_reused_after_reset() {
+        let now = current_utc_epoch();
+        let five_hour_reset = now + 600;
+        let week_reset = now + 86_400;
+        let cached_claude_json = format!(
+            r#"{{"five_hour":{{"used_percentage":100.0,"resets_at":{five_hour_reset}}},"week":{{"used_percentage":20.0,"resets_at":{week_reset}}}}}"#
+        );
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+
+        // Active 0% window throttles before reset.
+        update_snapshot_with_claude_json_at(&mut snapshot, &cached_claude_json, now);
+        let claude = snapshot.get_card(ProviderId::Claude, None).unwrap();
+        assert_eq!(claude.five_hour_percent, Some(0));
+        assert_eq!(claude.week_percent, Some(80));
+        assert!(claude.is_throttled);
+        assert!(snapshot.has_throttle);
+
+        // Reusing the exact same payload at or after reset drops the expired 0% window.
+        for elapsed_now in [five_hour_reset, five_hour_reset + 1] {
+            update_snapshot_with_claude_json_at(&mut snapshot, &cached_claude_json, elapsed_now);
+            let claude = snapshot.get_card(ProviderId::Claude, None).unwrap();
+            assert_eq!(claude.five_hour_percent, None);
+            assert_eq!(claude.five_hour_reset, None);
+            assert_eq!(claude.five_hour_reset_epoch, None);
+            assert_eq!(claude.week_percent, Some(80));
+            assert!(!claude.is_throttled);
+            assert!(!snapshot.has_throttle);
+        }
+
+        // Channel reuse across generations with an already-elapsed 0% window stays unthrottled.
+        let past_reset = now - 1;
+        let payload = serde_json::json!({
+            "pending": false,
+            "quota_generation": 2,
+            "providers": {
+                "claude": format!(
+                    r#"{{"five_hour":{{"used_percentage":100.0,"resets_at":{past_reset}}},"week":{{"used_percentage":15.0,"resets_at":{week_reset}}}}}"#
+                )
+            }
+        });
+        assert_eq!(
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, false),
+            ChannelQuotaSample::Measured(Vec::new())
+        );
+        let claude = snapshot.get_card(ProviderId::Claude, None).unwrap();
+        assert_eq!(claude.five_hour_percent, None);
+        assert_eq!(claude.five_hour_reset, None);
+        assert_eq!(claude.five_hour_reset_epoch, None);
+        assert_eq!(claude.week_percent, Some(85));
+        assert!(!claude.is_throttled);
         assert!(!snapshot.has_throttle);
     }
 
