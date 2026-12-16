@@ -124,6 +124,33 @@ class WslHealthTests(unittest.TestCase):
             probe._thread.join(timeout=3)
             self.assertEqual(measure.call_count, 2)
 
+    def test_guard_close_raises_cleanup_failed_when_probe_thread_stays_alive(self):
+        probe = channel._GuardStatus()
+        started = threading.Event()
+        release = threading.Event()
+
+        def stuck_measure():
+            started.set()
+            if not release.wait(3):
+                raise AssertionError('test did not release guard probe')
+            return None
+
+        with patch.object(probe, '_measure', side_effect=stuck_measure):
+            try:
+                self.assertIsNone(probe.snapshot())
+                self.assertTrue(started.wait(timeout=2))
+                with (
+                    patch.object(probe._thread, 'join', return_value=None) as join,
+                    self.assertRaises(channel.CleanupFailed),
+                ):
+                    probe.close()
+                join.assert_called_once_with(timeout=2)
+                self.assertTrue(probe._closed)
+            finally:
+                release.set()
+                if probe._thread is not None:
+                    probe._thread.join(timeout=3)
+
 
 class StatusChannelTests(unittest.TestCase):
     def test_only_visible_quota_requests_authorize_qwen_refreshes(self):
@@ -776,6 +803,71 @@ channel._GuardStatus = lambda: guard
             self.assertTrue(self.response(child, timeout=1)['closed'])
             self.assertEqual(child.wait(timeout=2), 0)
             self.assertIn(self.process_state(pid), {b'Z', b'X'})
+
+    def test_stuck_guard_probe_fails_closed_without_closed_ack_and_runs_cleanup(self):
+        child = self.start(
+            "    return {'ok': True}",
+            """
+import json, threading
+
+events = []
+started = threading.Event()
+release = threading.Event()
+
+def stuck_measure():
+    started.set()
+    release.wait(10)
+    return None
+
+guard = channel._GuardStatus()
+guard._measure = stuck_measure
+real_guard_close = guard.close
+def tracked_guard_close():
+    assert started.wait(timeout=2), 'guard probe did not start'
+    try:
+        return real_guard_close()
+    except channel.CleanupFailed:
+        events.append('guard_close_failed')
+        raise
+guard.close = tracked_guard_close
+channel._GuardStatus = lambda: guard
+
+real_refresher = channel.QuotaRefresher()
+real_stop = real_refresher.stop
+def tracked_stop():
+    events.append('quota_stop')
+    return real_stop()
+real_refresher.stop = tracked_stop
+channel.QuotaRefresher = lambda: real_refresher
+
+class DummyChild:
+    pid = 999999
+
+dummy_child = DummyChild()
+with channel._children_lock:
+    channel._children.add(dummy_child)
+
+def fake_reap(proc):
+    events.append(['reap', proc.pid])
+    with channel._children_lock:
+        channel._children.discard(proc)
+    print('CLEANUP_EVENTS:' + json.dumps(events), file=sys.stderr, flush=True)
+channel.reap = fake_reap
+""",
+        )
+        self.request(child)
+        self.assertEqual(self.response(child, timeout=2)['status'], {'ok': True})
+        child.stdin.close()
+        self.assertNotEqual(child.wait(timeout=5), 0)
+        self.assertEqual(child.stdout.read(), b'')
+        stderr = child.stderr.read()
+        self.assertIn(b'CleanupFailed: Guard probe shutdown not confirmed', stderr)
+        cleanup_lines = [line for line in stderr.splitlines() if line.startswith(b'CLEANUP_EVENTS:')]
+        self.assertEqual(len(cleanup_lines), 1)
+        self.assertEqual(
+            json.loads(cleanup_lines[0].split(b':', 1)[1]),
+            ['guard_close_failed', 'quota_stop', ['reap', 999999]],
+        )
 
     def test_reuse_and_log_isolation_and_boot_marker(self):
         child=self.start("    print('maintenance log')\n    return {'pid':os.getpid(),'boot':watcher._STATUS_WINDOWS_BOOT_ID}")

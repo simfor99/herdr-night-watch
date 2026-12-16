@@ -706,8 +706,11 @@ class _GuardStatus:
             if self._child is not None:
                 with contextlib.suppress(ProcessLookupError):
                     self._child.kill()
-        if self._thread is not None:
-            self._thread.join(timeout=2)
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=2)
+            if thread.is_alive():
+                raise CleanupFailed("Guard probe shutdown not confirmed")
 
 
 def _response_frame(response: dict) -> str:
