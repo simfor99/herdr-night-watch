@@ -165,11 +165,11 @@ if (Test-Path -LiteralPath $directory) {
 if ($existing -and ($existing.State -in @(2,4) -or $existing.GetInstances(0).Count -ne 0)) { throw 'Close the live window and wait 12 seconds before updating.' }
 if ($Uninstall) {
     if ($existing) {
-        $root.DeleteTask($name, 0)
         foreach ($installed in @($launcherTarget, $sensorTarget)) {
             if ([IO.File]::Exists($installed)) { [IO.File]::Delete($installed) }
         }
         if ([IO.Directory]::Exists($directory)) { [IO.Directory]::Delete($directory, $false) }
+        $root.DeleteTask($name, 0)
     }
     return
 }
