@@ -4,6 +4,30 @@ Herdr Night Watch is released under the MIT License. The weather feature is a
 separate runtime integration: it calls Open-Meteo over HTTPS and does not bundle
 Open-Meteo source code or a copy of its service data.
 
+## CPU temperature
+
+The Windows x64 sensor helper uses the unmodified
+[LibreHardwareMonitorLib 0.9.6](https://www.nuget.org/packages/LibreHardwareMonitorLib/0.9.6)
+under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/).
+The [corresponding source](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/tree/3d331e3370efb858411f19511373eff65a218701)
+and [upstream notices](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/tree/v0.9.6/Licenses)
+are available from LibreHardwareMonitor. The library includes PawnIO modules.
+The [PawnIO driver](https://pawnio.eu/) is installed separately. Package versions
+and integrity hashes are recorded in `windows/CpuSensor/packages.lock.json`.
+
+The sensor also uses these dependencies through LibreHardwareMonitorLib.
+
+- [BlackSharp.Core 1.0.7](https://github.com/Blacktempel/BlackSharp/tree/c70b735c6cec123ee8a046ac4a0bc6c606f52cf0),
+  [DiskInfoToolkit 1.1.2](https://github.com/Blacktempel/DiskInfoToolkit/tree/25319eae5781e75bcf141e844ceab2afe94d40ea)
+  and [RAMSPDToolkit-NDD 1.4.2](https://github.com/Blacktempel/RAMSPDToolkit/tree/3b47b960e0830fef344624ad5e389675d5f0a1ce)
+  by Florian K. use the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/).
+  The links point to the source revisions recorded in the packages.
+- [HidSharp 2.6.4](https://www.nuget.org/packages/HidSharp/2.6.4),
+  copyright 2010-2025 James F. Bellinger, uses the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+  The package includes the license in `LICENSE.txt`.
+- [Mono.Posix.NETStandard 1.0.0](https://www.nuget.org/packages/Mono.Posix.NETStandard/1.0.0)
+  is provided by Microsoft under its [published license](https://go.microsoft.com/fwlink/?linkid=869050).
+
 ## Open-Meteo weather and geocoding
 
 The live window uses the following Open-Meteo services:

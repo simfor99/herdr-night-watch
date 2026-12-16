@@ -2,9 +2,13 @@
 name = "herdr-night-watch"
 version = "0.1.44"
 edition = "2024"
-description = "Windows tray app and fail-closed watcher for Herdr agent work"
+description = "Windows tray app for Herdr with safe sleep and shutdown, AI quota tracking and optional CPU temperature monitoring"
 license = "MIT"
 repository = "https://github.com/simfor99/herdr-night-watch"
+
+[features]
+default = ["local-cpu"]
+local-cpu = ["dep:tempfile"]
 
 [dependencies]
 anyhow = "1"
@@ -17,6 +21,7 @@ eframe = { version = "0.35", features = ["glow"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.dependencies]
+tempfile = { version = "3", optional = true }
 winreg = "0.56"
 pollster = "0.4"
 windows = { version = "0.62", features = [

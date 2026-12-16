@@ -2,7 +2,10 @@
 param(
     [string]$TaskName = 'Herdr Night Watch',
     [string]$Distro = 'Ubuntu',
-    [string]$WatcherPath = '/home/user/.codex/bin/herdr-night-watch.py'
+    [string]$WatcherPath = '/home/user/.codex/bin/herdr-night-watch.py',
+    [switch]$InstallCpuDriver,
+    [switch]$InstallCpuSensor,
+    [string]$TrayPath = "$env:USERPROFILE\Apps\HerdrNachtwaechter\Herdr-Nachtwaechter.exe"
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,7 +32,7 @@ if (-not (Test-Path $hiddenLauncher)) {
 $action = New-ScheduledTaskAction `
     -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
     -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$hiddenLauncher`""
-$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+$principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
@@ -47,3 +50,11 @@ Register-ScheduledTask `
     -Force | Out-Null
 
 Write-Host "Installed hidden task '$TaskName'. The tray app is the only user interface."
+
+if ($InstallCpuDriver -or $InstallCpuSensor) {
+    & (Join-Path $PSScriptRoot 'Install-PawnIO.ps1')
+}
+
+if ($InstallCpuSensor) {
+    & (Join-Path $PSScriptRoot 'Install-CpuSensor.ps1') -TrayPath $TrayPath
+}

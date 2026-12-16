@@ -10,6 +10,10 @@ mod repaint_cadence;
 #[cfg(any(windows, test))]
 mod status_channel;
 
+#[cfg(all(test, windows, target_arch = "x86_64", feature = "local-cpu"))]
+#[path = "../windows/CpuSensor/launcher.rs"]
+mod cpu_launcher;
+
 #[cfg(windows)]
 mod autostart;
 #[cfg(windows)]
@@ -51,6 +55,15 @@ mod window_settings;
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
+    #[cfg(all(feature = "local-cpu", target_arch = "x86_64"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--export-cpu-sensor")) {
+        let dir = std::env::args_os()
+            .nth(2)
+            .ok_or_else(|| anyhow::anyhow!("missing export directory"))?;
+        return Ok(system_metrics::local_cpu::export(std::path::Path::new(
+            &dir,
+        ))?);
+    }
     let result = if std::env::args().any(|argument| argument == "--settings") {
         settings::run()
     } else if std::env::args().any(|argument| argument == "--live-status") {
