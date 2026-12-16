@@ -105,7 +105,7 @@ def _quota_tools_dir() -> Path:
 
 
 def _resolve_fetcher_script(tools_dir: Path, filename: str) -> Path:
-    candidate = Path(os.path.abspath(tools_dir / filename))
+    candidate = (tools_dir / filename).absolute()
     if candidate.is_file():
         return candidate
     sibling = Path(__file__).resolve().parent / filename
@@ -214,7 +214,7 @@ def _run_quota_fetcher(
     script_path = _quota_fetcher_path(arguments)
     if not script_path.is_file():
         return None
-    resolved_script = os.path.abspath(script_path)
+    resolved_script = str(script_path.absolute())
     if arguments[0] == sys.executable and len(arguments) > 1:
         arguments = [arguments[0], resolved_script, *arguments[2:]]
     else:

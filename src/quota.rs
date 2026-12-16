@@ -3723,24 +3723,47 @@ fn apply_provider_samples<'a>(
 
 #[cfg(windows)]
 pub fn fetch_live_snapshot(current: &QuotaSnapshot) -> QuotaSnapshot {
+    fetch_live_snapshot_with(
+        current,
+        || crate::backend::poll_quotas().ok(),
+        crate::backend::quota_show_qwen,
+        Instant::now,
+        std::thread::sleep,
+        fetch_legacy_quota_samples,
+    )
+}
+
+#[cfg(any(windows, test))]
+fn fetch_live_snapshot_with(
+    current: &QuotaSnapshot,
+    mut poll: impl FnMut() -> Option<crate::status_channel::QuotaReply>,
+    show_qwen: impl Fn() -> bool,
+    now: impl Fn() -> Instant,
+    mut sleep: impl FnMut(std::time::Duration),
+    run_legacy: impl Fn(&mut QuotaSnapshot, &[LegacyQuota], bool, Instant),
+) -> QuotaSnapshot {
     use crate::status_channel::QuotaReply;
     use std::time::Duration;
 
     // One refresh keeps one total budget of 30 seconds: the wait for the
     // channel and the embedded queries for missing fetcher scripts share it.
+    // Waiting breaks after 3 seconds if the channel has not replied; once the
+    // channel reports Pending (actively measuring), wait up to TOTAL_BUDGET
+    // for Measured/Unchanged and pass the remaining budget to legacy queries.
+    const INITIAL_WAIT: Duration = Duration::from_secs(3);
     const TOTAL_BUDGET: Duration = Duration::from_secs(30);
 
-    let started = Instant::now();
+    let started = now();
+    let total_deadline = started + TOTAL_BUDGET;
+    let mut deadline = started + INITIAL_WAIT;
     let mut updated = current.clone();
     let mut unserved = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        match crate::backend::poll_quotas() {
-            Ok(QuotaReply::Waiting) => {}
-            Ok(QuotaReply::Sample { session, payload }) => {
-                let show_qwen = crate::backend::quota_show_qwen();
-                match apply_channel_quotas_payload(&mut updated, session, &payload, show_qwen) {
-                    ChannelQuotaSample::Pending => {}
+        match poll() {
+            Some(QuotaReply::Waiting) => {}
+            Some(QuotaReply::Sample { session, payload }) => {
+                match apply_channel_quotas_payload(&mut updated, session, &payload, show_qwen()) {
+                    ChannelQuotaSample::Pending => deadline = total_deadline,
                     ChannelQuotaSample::Unchanged => break,
                     ChannelQuotaSample::Measured(unserved_now) => {
                         unserved = unserved_now;
@@ -3748,35 +3771,25 @@ pub fn fetch_live_snapshot(current: &QuotaSnapshot) -> QuotaSnapshot {
                     }
                 }
             }
-            Ok(QuotaReply::Unsupported) => {
+            Some(QuotaReply::Unsupported) => {
                 // Without any fetcher script the channel serves nothing.
-                fetch_legacy_quota_samples(
-                    &mut updated,
-                    &LegacyQuota::ALL,
-                    crate::backend::quota_show_qwen(),
-                    started + TOTAL_BUDGET,
-                );
+                run_legacy(&mut updated, &LegacyQuota::ALL, show_qwen(), total_deadline);
                 return updated;
             }
-            Err(_) => break,
+            None => break,
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(now());
         if remaining.is_zero() {
             break;
         }
         // The channel mutex is released before waiting for the sampler.
-        std::thread::sleep(remaining.min(Duration::from_millis(150)));
+        sleep(remaining.min(Duration::from_millis(150)));
     }
     if !unserved.is_empty() {
         // A partial installation: the channel values are already in the
         // measurements, the missing providers follow from the embedded
         // queries before the refresh reaches the UI.
-        fetch_legacy_quota_samples(
-            &mut updated,
-            &unserved,
-            crate::backend::quota_show_qwen(),
-            started + TOTAL_BUDGET,
-        );
+        run_legacy(&mut updated, &unserved, show_qwen(), total_deadline);
     }
     apply_codex_fetch_output(&mut updated, None);
     apply_claude_fetch_output(&mut updated, None);
@@ -7909,5 +7922,109 @@ def fetch_provider_status(adapter, *, write_quotas):
             apply_channel_quotas_payload(&mut snapshot, 1, &payload, true),
             ChannelQuotaSample::Unchanged
         );
+    }
+
+    #[test]
+    fn pending_channel_waits_past_initial_deadline_and_runs_missing_fallback_in_same_refresh() {
+        use crate::status_channel::QuotaReply;
+        use std::cell::{Cell, RefCell};
+        use std::time::Duration;
+
+        let baseline = QuotaSnapshot::measured_baseline();
+        let started = Instant::now();
+
+        // Pure Waiting without a channel reply still aborts after 3 seconds.
+        let waiting_clock = Cell::new(started);
+        let _ = fetch_live_snapshot_with(
+            &baseline,
+            || Some(QuotaReply::Waiting),
+            || false,
+            || waiting_clock.get(),
+            |step| waiting_clock.set(waiting_clock.get() + step),
+            |_, _, _, _| panic!("legacy fallback must not run without Measured"),
+        );
+        assert_eq!(
+            waiting_clock.get().duration_since(started),
+            Duration::from_secs(3)
+        );
+
+        // Once Pending is observed, the wait continues within the 30s TOTAL_BUDGET
+        // even across subsequent Waiting polls, and runs the missing GLM fallback
+        // in the same refresh.
+        let pending_payload = serde_json::json!({
+            "pending": true,
+            "quota_generation": 0,
+            "providers": {}
+        });
+        let agy = r#"{"version":1,"active_account":"acc2","pooled_count":1,"pool_next_refill_epoch":null,"accounts":[{"id":"acc2","label":"privat","email":"privat@example.invalid","is_active":true,"auth_state":"ok","five_hour_pct":88,"five_hour_reset":null,"week_pct":97,"week_reset":"2026-12-02T11:12:28Z"}]}"#;
+        let measured_payload = serde_json::json!({
+            "pending": false,
+            "quota_generation": 1,
+            "missing_fetchers": ["glm"],
+            "providers": {"agy": agy, "glm": null}
+        });
+
+        let clock = Cell::new(started);
+        let poll_count = Cell::new(0usize);
+        let legacy_calls: RefCell<Vec<(Vec<LegacyQuota>, Duration)>> = RefCell::new(Vec::new());
+        let updated = fetch_live_snapshot_with(
+            &baseline,
+            || {
+                let n = poll_count.get();
+                poll_count.set(n + 1);
+                let elapsed = clock.get().duration_since(started);
+                if n == 0 {
+                    Some(QuotaReply::Sample {
+                        session: 1,
+                        payload: pending_payload.clone(),
+                    })
+                } else if elapsed < Duration::from_secs(5) {
+                    Some(QuotaReply::Waiting)
+                } else {
+                    Some(QuotaReply::Sample {
+                        session: 1,
+                        payload: measured_payload.clone(),
+                    })
+                }
+            },
+            || false,
+            || clock.get(),
+            |step| clock.set(clock.get() + step),
+            |snapshot, quotas, show_qwen, deadline| {
+                legacy_calls
+                    .borrow_mut()
+                    .push((quotas.to_vec(), deadline.duration_since(started)));
+                assert!(!show_qwen);
+                let legacy_now = clock.get();
+                run_legacy_quota_samples(
+                    snapshot,
+                    quotas,
+                    || show_qwen,
+                    deadline,
+                    move || legacy_now,
+                    |quota, _| {
+                        assert_eq!(quota, LegacyQuota::Glm);
+                        Some(r#"{"code":200,"msg":"Operation successful","data":{"limits":[{"type":"TIME_LIMIT","unit":5,"number":1,"usage":4000,"currentValue":1600,"remaining":2400,"percentage":40,"nextResetTime":1790868874997,"usageDetails":[]},{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":12,"nextResetTime":1789822910132}],"level":"max"},"success":true}"#.to_string())
+                    },
+                );
+            },
+        );
+
+        assert!(clock.get().duration_since(started) >= Duration::from_secs(5));
+        assert!(clock.get().duration_since(started) < Duration::from_secs(6));
+        assert_eq!(
+            legacy_calls.into_inner(),
+            vec![(vec![LegacyQuota::Glm], Duration::from_secs(30))]
+        );
+        assert_eq!(
+            updated
+                .get_card(ProviderId::Agy, Some("acc2"))
+                .unwrap()
+                .week_percent,
+            Some(97)
+        );
+        let glm = updated.get(ProviderId::Glm).unwrap();
+        assert_eq!(glm.five_hour_percent, Some(88));
+        assert_eq!(glm.week_percent, Some(60));
     }
 }

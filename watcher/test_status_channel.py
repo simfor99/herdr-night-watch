@@ -421,6 +421,40 @@ class StatusChannelTests(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
 
+    def test_tools_dir_with_symlink_before_parent_resolves_target_script(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            lexical_tools = root / 'tools'
+            lexical_tools.mkdir()
+            lexical_script = lexical_tools / 'fetch_glm.sh'
+            lexical_script.write_text('#!/bin/sh\necho from-lexical\n', encoding='utf-8')
+            lexical_script.chmod(0o755)
+
+            release_app = root / 'releases' / 'v1' / 'app'
+            release_tools = root / 'releases' / 'v1' / 'tools'
+            release_app.mkdir(parents=True)
+            release_tools.mkdir(parents=True)
+            target_script = release_tools / 'fetch_glm.sh'
+            target_script.write_text('#!/bin/sh\necho from-symlink-target\n', encoding='utf-8')
+            target_script.chmod(0o755)
+
+            current_link = root / 'current'
+            current_link.symlink_to(release_app)
+            tools_dir = current_link / '..' / 'tools'
+
+            resolved = channel._resolve_fetcher_script(tools_dir, 'fetch_glm.sh')
+            self.assertTrue(resolved.is_absolute())
+            self.assertEqual(resolved, (tools_dir / 'fetch_glm.sh').absolute())
+            self.assertNotEqual(resolved, Path(os.path.abspath(tools_dir / 'fetch_glm.sh')))
+            self.assertEqual(resolved.resolve(), target_script.resolve())
+
+            specs = dict((name, argv) for name, argv, _ in channel._quota_fetcher_specs(tools_dir, show_qwen=False))
+            self.assertEqual(specs['glm'], [str(resolved)])
+            self.assertEqual(
+                channel._run_quota_fetcher(specs['glm'], 5.0, threading.Event()),
+                'from-symlink-target\n',
+            )
+
     def test_expired_qwen_is_omitted_from_snapshot_and_missing_fetchers_during_base_refresh(self):
         for qwen_present in (True, False):
             with self.subTest(qwen_present=qwen_present), tempfile.TemporaryDirectory() as folder:
