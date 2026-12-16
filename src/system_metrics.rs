@@ -3,6 +3,9 @@
 //! These values are informational only. They are deliberately kept outside the
 //! Herdr watcher and never participate in the shutdown decision.
 
+#[cfg(target_arch = "x86_64")]
+mod local_cpu;
+
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -154,9 +157,10 @@ foreach ($address in @('127.0.0.1', '::1')) { & $addEndpoint $address $defaultPo
 
 use windows_sys::Win32::Foundation::{BOOL, FILETIME};
 use windows_sys::Win32::System::Performance::{
-    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
-    PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
-    PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE,
+    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA, PdhAddEnglishCounterW,
+    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue,
+    PdhOpenQueryW,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::GetSystemTimes;
@@ -169,11 +173,13 @@ pub struct SystemMetrics {
     pub ram_percent: Option<u8>,
     pub cpu_temperature_c: Option<u8>,
     pub gpu_temperature_c: Option<u8>,
+    pub cpu_watts: Option<u16>,
     pub gpu_watts: Option<u16>,
     pub gpu_power_percent: Option<u8>,
 }
 
 pub struct CancellationToken {
+    pub session_locked: Arc<AtomicBool>,
     cancelled: AtomicBool,
     wait_lock: Mutex<()>,
     wake: Condvar,
@@ -182,6 +188,7 @@ pub struct CancellationToken {
 impl CancellationToken {
     pub fn new() -> Self {
         Self {
+            session_locked: Arc::new(AtomicBool::new(false)),
             cancelled: AtomicBool::new(false),
             wait_lock: Mutex::new(()),
             wake: Condvar::new(),
@@ -258,34 +265,45 @@ impl CpuTemperatureSampler {
             .name("herdr-cpu-temperature-sensor".to_owned())
             .spawn(move || {
                 let mut retry_interval = CPU_TEMPERATURE_RETRY_INTERVAL;
-                loop {
-                    if worker_cancellation.is_cancelled() {
-                        break;
-                    }
-                    let endpoints =
-                        discover_lhm_endpoints(&worker_cancellation.cancelled).unwrap_or_default();
-                    if worker_cancellation.is_cancelled() {
-                        break;
-                    }
-                    let sampled_at = Instant::now();
-                    let value = if endpoints.is_empty() {
+                let mut fallback_due = Instant::now();
+                #[cfg(target_arch = "x86_64")]
+                let mut sensor = local_cpu::Reader::default();
+                while !worker_cancellation.is_cancelled() {
+                    let cancelled = &worker_cancellation.cancelled;
+                    let update = if worker_cancellation.session_locked.load(Ordering::Acquire) {
+                        #[cfg(target_arch = "x86_64")]
+                        sensor.attach();
+                        fallback_due = Instant::now();
                         None
                     } else {
-                        read_cpu_temperature_from_lhm(&endpoints, &worker_cancellation.cancelled)
-                            .unwrap_or_default()
+                        #[cfg(target_arch = "x86_64")]
+                        let local = sensor.read(cancelled);
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let local: Option<CpuTemperatureUpdate> = None;
+                        // A fresh local update can explicitly clear the cached temperature.
+                        cpu_temperature_with_fallback(local, cancelled, || {
+                            if cfg!(target_arch = "x86_64") || Instant::now() < fallback_due {
+                                return None;
+                            }
+                            let endpoints = discover_lhm_endpoints(cancelled).unwrap_or_default();
+                            let sampled_at = Instant::now();
+                            let value = read_cpu_temperature_from_lhm(&endpoints, cancelled)
+                                .ok()
+                                .flatten();
+                            fallback_due = Instant::now()
+                                + cpu_temperature_refresh_interval(
+                                    value.is_some(),
+                                    &mut retry_interval,
+                                );
+                            Some(CpuTemperatureUpdate { value, sampled_at })
+                        })
                     };
-                    if worker_cancellation.is_cancelled() {
-                        break;
-                    }
-                    let refresh_interval =
-                        cpu_temperature_refresh_interval(value.is_some(), &mut retry_interval);
-                    if sender
-                        .send(CpuTemperatureUpdate { value, sampled_at })
-                        .is_err()
+                    if let Some(update) = update
+                        && (worker_cancellation.is_cancelled() || sender.send(update).is_err())
                     {
                         break;
                     }
-                    if worker_cancellation.wait_timeout(refresh_interval) {
+                    if worker_cancellation.wait_timeout(Duration::from_secs(2)) {
                         break;
                     }
                 }
@@ -401,7 +419,7 @@ impl Sampler {
         }
         let cpu_percent = sample_cpu(&mut self.cpu_previous);
         let ram_percent = sample_ram();
-        let gpu_percent = self
+        let (gpu_percent, cpu_watts) = self
             .query
             .as_mut()
             .map(PdhQuery::sample)
@@ -427,6 +445,7 @@ impl Sampler {
             gpu_temperature_c: nvidia
                 .as_ref()
                 .and_then(|telemetry| telemetry.temperature_c),
+            cpu_watts,
             gpu_watts,
             gpu_power_percent,
         }
@@ -436,6 +455,8 @@ impl Sampler {
 struct PdhQuery {
     handle: isize,
     gpu: Option<isize>,
+    cpu_power: Option<isize>,
+    items: Vec<PDH_FMT_COUNTERVALUE_ITEM_W>,
 }
 
 impl PdhQuery {
@@ -448,23 +469,24 @@ impl PdhQuery {
 
         let query = Self {
             handle,
+            items: Vec::new(),
             gpu: add_counter(handle, r"\GPU Engine(*)\Utilization Percentage"),
+            cpu_power: add_counter(handle, r"\Energy Meter(RAPL_Package0_PKG)\Power"),
         };
-        if query.gpu.is_none() {
-            unsafe { PdhCloseQuery(handle) };
-            None
-        } else {
-            Some(query)
-        }
+        (query.gpu.is_some() || query.cpu_power.is_some()).then_some(query)
     }
 
-    fn sample(&mut self) -> Option<u8> {
+    fn sample(&mut self) -> (Option<u8>, Option<u16>) {
         if unsafe { PdhCollectQueryData(self.handle) } != 0 {
-            return None;
+            return (None, None);
         }
 
-        let gpu = self.gpu.and_then(read_max);
-        gpu.map(percentage)
+        let gpu_percent = self
+            .gpu
+            .and_then(|counter| read_max(counter, &mut self.items))
+            .map(percentage);
+        let cpu_watts = self.cpu_power.and_then(read_cpu_watts);
+        (gpu_percent, cpu_watts)
     }
 }
 
@@ -483,14 +505,31 @@ fn add_counter(query: isize, path: &str) -> Option<isize> {
     (status == 0).then_some(counter)
 }
 
-fn read_max(counter: isize) -> Option<f64> {
-    formatted_values(counter)
-        .into_iter()
-        .map(|value| value.max(0.0))
-        .max_by(|left, right| left.total_cmp(right))
+fn read_cpu_watts(counter: isize) -> Option<u16> {
+    // Formatting flags from pdh.h, missing from windows-sys 0.59.
+    const PDH_FMT_NOSCALE: u32 = 0x1000;
+    const PDH_FMT_NOCAP100: u32 = 0x8000;
+    let mut value: PDH_FMT_COUNTERVALUE = unsafe { zeroed() };
+    let status = unsafe {
+        PdhGetFormattedCounterValue(
+            counter,
+            PDH_FMT_DOUBLE | PDH_FMT_NOSCALE | PDH_FMT_NOCAP100,
+            null_mut(),
+            &mut value,
+        )
+    };
+    cpu_watts_from_pdh(status, &value)
 }
 
-fn formatted_values(counter: isize) -> Vec<f64> {
+fn cpu_watts_from_pdh(status: u32, value: &PDH_FMT_COUNTERVALUE) -> Option<u16> {
+    if status != 0 || !matches!(value.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA) {
+        return None;
+    }
+    let milliwatts = unsafe { value.Anonymous.doubleValue };
+    rounded_watts(milliwatts / 1_000.0)
+}
+
+fn read_max(counter: isize, items: &mut Vec<PDH_FMT_COUNTERVALUE_ITEM_W>) -> Option<f64> {
     let mut buffer_size = 0u32;
     let mut item_count = 0u32;
     let status = unsafe {
@@ -503,15 +542,12 @@ fn formatted_values(counter: isize) -> Vec<f64> {
         )
     };
     if status != PDH_MORE_DATA || buffer_size == 0 || item_count == 0 {
-        return Vec::new();
+        return None;
     }
 
     let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
     let item_capacity = (buffer_size as usize).div_ceil(item_size);
-    let mut items = Vec::with_capacity(item_capacity);
-    for _ in 0..item_capacity {
-        items.push(unsafe { zeroed::<PDH_FMT_COUNTERVALUE_ITEM_W>() });
-    }
+    items.resize_with(item_capacity, || unsafe { zeroed() });
     let mut actual_size = buffer_size;
     let mut actual_count = item_count;
     let status = unsafe {
@@ -524,11 +560,11 @@ fn formatted_values(counter: isize) -> Vec<f64> {
         )
     };
     if status != 0 {
-        return Vec::new();
+        return None;
     }
 
     items
-        .into_iter()
+        .iter()
         .take(actual_count as usize)
         .filter_map(|item| {
             if item.FmtValue.CStatus != PDH_CSTATUS_VALID_DATA
@@ -539,7 +575,8 @@ fn formatted_values(counter: isize) -> Vec<f64> {
             Some(unsafe { item.FmtValue.Anonymous.doubleValue })
         })
         .filter(|value| value.is_finite())
-        .collect()
+        .map(|v| v.max(0.0))
+        .max_by(f64::total_cmp)
 }
 
 fn sample_cpu(previous: &mut Option<CpuSample>) -> Option<u8> {
@@ -586,6 +623,11 @@ fn percentage(value: f64) -> u8 {
     value.round().clamp(0.0, 100.0) as u8
 }
 
+fn rounded_watts(watts: f64) -> Option<u16> {
+    let rounded = watts.round();
+    (watts >= 0.0 && rounded <= f64::from(u16::MAX)).then_some(rounded as u16)
+}
+
 #[derive(Clone, Copy)]
 struct NvidiaTelemetry {
     temperature_c: Option<u8>,
@@ -619,6 +661,7 @@ fn parse_nvidia_gpu_telemetry(output: &[u8]) -> Option<NvidiaTelemetry> {
     let mut power_watts = 0.0;
     let mut power_found = false;
     let mut power_limit_watts = 0.0;
+    let mut power_limits_complete = true;
     let mut temperature_c = None;
     let mut vram_used_mib = 0.0;
     let mut vram_total_mib = 0.0;
@@ -626,7 +669,10 @@ fn parse_nvidia_gpu_telemetry(output: &[u8]) -> Option<NvidiaTelemetry> {
     for line in String::from_utf8_lossy(output).lines() {
         let mut columns = line.split(',').map(str::trim);
         let temperature = columns.next().and_then(|value| value.parse::<f64>().ok());
-        let power = columns.next().and_then(|value| value.parse::<f64>().ok());
+        let power = columns
+            .next()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|&value| rounded_watts(value).is_some());
         let power_limit = columns.next().and_then(|value| value.parse::<f64>().ok());
         let used = columns.next().and_then(|value| value.parse::<f64>().ok());
         let total = columns.next().and_then(|value| value.parse::<f64>().ok());
@@ -643,11 +689,13 @@ fn parse_nvidia_gpu_telemetry(output: &[u8]) -> Option<NvidiaTelemetry> {
             temperature_c = Some(temperature_c.map_or(value, |current: u8| current.max(value)));
         }
         if let Some(value) = power {
-            power_watts += value.max(0.0);
+            power_watts += value;
             power_found = true;
-        }
-        if let Some(value) = power_limit {
-            power_limit_watts += value.max(0.0);
+            if let Some(limit) = power_limit.filter(|&limit| limit.is_finite() && limit > 0.0) {
+                power_limit_watts += limit;
+            } else {
+                power_limits_complete = false;
+            }
         }
         if let Some(value) = used {
             vram_used_mib += value.max(0.0);
@@ -661,18 +709,69 @@ fn parse_nvidia_gpu_telemetry(output: &[u8]) -> Option<NvidiaTelemetry> {
     }
     let vram_percent =
         (vram_total_mib > 0.0).then(|| percentage(vram_used_mib / vram_total_mib * 100.0));
-    let power_percent =
-        (power_limit_watts > 0.0).then(|| percentage(power_watts / power_limit_watts * 100.0));
+    let rounded_power_watts = power_found.then(|| rounded_watts(power_watts)).flatten();
+    let power_percent = (rounded_power_watts.is_some()
+        && power_limits_complete
+        && power_limit_watts.is_finite()
+        && power_limit_watts > 0.0)
+        .then(|| percentage(power_watts / power_limit_watts * 100.0));
     Some(NvidiaTelemetry {
         temperature_c,
-        power_watts: power_found
-            .then(|| power_watts.round().clamp(0.0, f64::from(u16::MAX)) as u16),
+        power_watts: rounded_power_watts,
         power_percent,
         vram_percent,
     })
 }
 
+fn cpu_temperature_with_fallback<T>(
+    local: Option<T>,
+    cancelled: &AtomicBool,
+    fallback: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    local.or_else(fallback)
+}
+
+// Do not start a PowerShell runtime just to learn that the optional server
+// is absent. On snapshot errors retain the old discovery path.
+fn lhm_running() -> Option<bool> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
+    entry.dwSize = std::mem::size_of_val(&entry) as u32;
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) };
+    let found = loop {
+        if more == 0 {
+            break (unsafe { GetLastError() } == ERROR_NO_MORE_FILES).then_some(false);
+        }
+        let name = &entry.szExeFile;
+        if name.iter().position(|c| *c == 0) == Some("LibreHardwareMonitor.exe".len())
+            && String::from_utf16_lossy(&name[.."LibreHardwareMonitor.exe".len()])
+                .eq_ignore_ascii_case("LibreHardwareMonitor.exe")
+        {
+            break Some(true);
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) };
+    };
+    unsafe { CloseHandle(snapshot) };
+    found
+}
+
 fn discover_lhm_endpoints(cancelled: &AtomicBool) -> Option<Vec<LhmEndpoint>> {
+    if cancelled.load(Ordering::Acquire) || lhm_running() == Some(false) {
+        return None;
+    }
     let output = run_powershell_query_with_cancel(
         LHM_CPU_TEMPERATURE_ENDPOINT_QUERY,
         CPU_TEMPERATURE_PROCESS_TIMEOUT,
@@ -1092,16 +1191,26 @@ fn cpu_temperature_from_lhm_json(payload: &serde_json::Value) -> Option<u8> {
         }
     }
 
-    let preferred = readings.iter().find(|(name, _)| {
+    let priority = |name: &str| {
         let name = name.to_ascii_lowercase();
-        name.contains("tctl/tdie") || name.contains("cpu package")
-    });
-    let selected = preferred.or_else(|| {
-        readings
-            .iter()
-            .max_by(|left, right| left.1.total_cmp(&right.1))
-    });
-    selected.map(|(_, value)| value.round().clamp(0.0, f64::from(u8::MAX)) as u8)
+        if name.contains("tctl/tdie") {
+            3
+        } else if name.contains("cpu package") {
+            2
+        } else if name == "core (tdie)" {
+            1
+        } else {
+            0
+        }
+    };
+    readings
+        .iter()
+        .max_by(|left, right| {
+            priority(&left.0)
+                .cmp(&priority(&right.0))
+                .then_with(|| left.1.total_cmp(&right.1))
+        })
+        .map(|(_, value)| value.round() as u8)
 }
 
 fn parse_lhm_temperature_value(raw_value: &serde_json::Value) -> Option<f64> {
@@ -1116,7 +1225,8 @@ fn parse_lhm_temperature_value(raw_value: &serde_json::Value) -> Option<f64> {
             .map_or(raw_text, |(index, _)| raw_text[..index].trim_end());
         raw_text.replace(',', ".").parse::<f64>().ok()?
     };
-    value.is_finite().then_some(value)
+    // Missing register access can produce zero or a sentinel instead of null.
+    (1.0..=150.0).contains(&value).then_some(value)
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -1127,6 +1237,51 @@ fn wide(value: &str) -> Vec<u16> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use windows_sys::Win32::System::Performance::PDH_CSTATUS_NO_INSTANCE;
+
+    #[test]
+    fn cpu_power_rounds_package_milliwatts_and_checks_range() {
+        use windows_sys::Win32::System::Performance::PDH_FMT_COUNTERVALUE_0;
+
+        for (milliwatts, expected) in [
+            (0.0, Some(0)),
+            (499.0, Some(0)),
+            (500.0, Some(1)),
+            (134_390.0, Some(134)),
+            (134_500.0, Some(135)),
+            (65_535_499.0, Some(u16::MAX)),
+            (65_535_500.0, None),
+            (-1.0, None),
+            (f64::NAN, None),
+            (f64::INFINITY, None),
+            (f64::NEG_INFINITY, None),
+        ] {
+            for counter_status in [PDH_CSTATUS_VALID_DATA, PDH_CSTATUS_NEW_DATA] {
+                let value = PDH_FMT_COUNTERVALUE {
+                    CStatus: counter_status,
+                    Anonymous: PDH_FMT_COUNTERVALUE_0 {
+                        doubleValue: milliwatts,
+                    },
+                };
+                assert_eq!(cpu_watts_from_pdh(0, &value), expected, "{milliwatts} mW");
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_power_rejects_failed_reads_and_invalid_counter_status() {
+        use windows_sys::Win32::System::Performance::PDH_FMT_COUNTERVALUE_0;
+
+        let mut value = PDH_FMT_COUNTERVALUE {
+            CStatus: PDH_CSTATUS_VALID_DATA,
+            Anonymous: PDH_FMT_COUNTERVALUE_0 {
+                doubleValue: 134_390.0,
+            },
+        };
+        assert_eq!(cpu_watts_from_pdh(PDH_CSTATUS_NO_INSTANCE, &value), None);
+        value.CStatus = PDH_CSTATUS_NO_INSTANCE;
+        assert_eq!(cpu_watts_from_pdh(0, &value), None);
+    }
 
     #[test]
     fn nvidia_gpu_telemetry_extracts_temperature_power_and_vram_usage() {
@@ -1137,6 +1292,47 @@ mod tests {
         assert_eq!(telemetry.power_watts, Some(116));
         assert_eq!(telemetry.power_percent, Some(46));
         assert_eq!(telemetry.vram_percent, Some(50));
+    }
+
+    #[test]
+    fn nvidia_gpu_telemetry_ignores_invalid_power_draws() {
+        for draw in ["N/A", "NaN", "inf", "-inf", "-0.1", "65535.5"] {
+            let invalid = format!("46, {draw}, 250, 4096, 8192\n");
+            let telemetry = parse_nvidia_gpu_telemetry(invalid.as_bytes()).unwrap();
+            assert_eq!(telemetry.temperature_c, Some(46));
+            assert_eq!(telemetry.vram_percent, Some(50));
+            assert_eq!(telemetry.power_watts, None, "power.draw={draw}");
+            assert_eq!(telemetry.power_percent, None, "power.draw={draw}");
+
+            let mixed = format!("{invalid}40, 100, 200, 4096, 8192\n");
+            let telemetry = parse_nvidia_gpu_telemetry(mixed.as_bytes()).unwrap();
+            assert_eq!(telemetry.power_watts, Some(100), "power.draw={draw}");
+            assert_eq!(telemetry.power_percent, Some(50), "power.draw={draw}");
+        }
+    }
+
+    #[test]
+    fn nvidia_gpu_telemetry_omits_power_percent_for_incomplete_limits() {
+        for limit in ["", "N/A", "NaN", "inf", "0", "-1"] {
+            let output = format!("46, 60, {limit}, 0, 0\n40, 100, 200, 0, 0\n");
+            let telemetry = parse_nvidia_gpu_telemetry(output.as_bytes()).unwrap();
+
+            assert_eq!(telemetry.power_watts, Some(160), "power.limit={limit:?}");
+            assert_eq!(telemetry.power_percent, None, "power.limit={limit:?}");
+        }
+    }
+
+    #[test]
+    fn nvidia_gpu_telemetry_preserves_zero_and_rejects_overflowing_totals() {
+        let zero = parse_nvidia_gpu_telemetry(b"46, 0, 250, 4096, 8192\n").unwrap();
+        assert_eq!(zero.power_watts, Some(0));
+        assert_eq!(zero.power_percent, Some(0));
+
+        let overflow =
+            parse_nvidia_gpu_telemetry(b"46, 40000, 50000, 0, 0\n46, 40000, 50000, 0, 0\n")
+                .unwrap();
+        assert_eq!(overflow.power_watts, None);
+        assert_eq!(overflow.power_percent, None);
     }
 
     fn failing_nvidia_reader(_cancelled: &AtomicBool) -> Option<NvidiaTelemetry> {
@@ -1170,9 +1366,8 @@ mod tests {
         // a healthy reader re-enables telemetry with fresh values. Age the
         // last-read marker past NVIDIA_REFRESH_INTERVAL so the attempt runs.
         sampler.nvidia_retry_at = Instant::now() - Duration::from_secs(1);
-        sampler.nvidia_last_read = paused_marker.map(|at| {
-            at - (NVIDIA_REFRESH_INTERVAL + Duration::from_secs(1))
-        });
+        sampler.nvidia_last_read =
+            paused_marker.map(|at| at - (NVIDIA_REFRESH_INTERVAL + Duration::from_secs(1)));
         sampler.nvidia_reader = healthy_nvidia_reader;
         let recovered = sampler
             .sample_nvidia()
@@ -1292,6 +1487,62 @@ mod tests {
             })
             .unwrap();
         assert_eq!(sampler.sample(), None);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn fresh_local_null_sample_clears_cached_temperature_without_fallback() {
+        let (temperature_tx, temperature_rx) = mpsc::channel();
+        let mut sampler = CpuTemperatureSampler::from_receiver(temperature_rx);
+        let cancelled = AtomicBool::new(false);
+        let now = Instant::now();
+
+        for (ticks, encoded_temperature, expected) in [(100, 68, Some(68)), (101, 0, None)] {
+            let local = local_cpu::decode((ticks << 8) | encoded_temperature, ticks, now);
+            let update = cpu_temperature_with_fallback(local, &cancelled, || {
+                panic!("a fresh local sample must not trigger fallback")
+            })
+            .expect("forward the fresh local sample");
+            temperature_tx.send(update).unwrap();
+            assert_eq!(sampler.sample(), expected);
+        }
+    }
+
+    #[test]
+    fn local_cpu_temperature_wins_without_starting_powershell() {
+        let payload = serde_json::json!({"Children": [
+            {"Type":"Temperature","SensorId":"/amdcpu/0/temperature/2","Text":"Core (Tctl/Tdie)","RawValue":91.25},
+            {"Type":"Temperature","SensorId":"/amdcpu/0/temperature/3","Text":"CCD1 (Tdie)","RawValue":95.0},
+            {"Type":"Temperature","SensorId":"/amdcpu/0/temperature/4","Text":"CPU Package","RawValue":89.5}
+        ]});
+        let local = cpu_temperature_from_lhm_json(&payload);
+        assert_eq!(
+            cpu_temperature_with_fallback(local, &AtomicBool::new(false), || panic!(
+                "unexpected discovery"
+            )),
+            Some(91)
+        );
+    }
+
+    #[test]
+    fn unavailable_sensor_uses_fallback_unless_cancelled() {
+        for raw in ["0", "0.1", "-1", "255", "NaN", "inf"] {
+            let payload = serde_json::json!({"Children": [
+                {"Type":"Temperature","SensorId":"/amdcpu/0/temperature/2","Text":"Core (Tctl/Tdie)","RawValue":raw}
+            ]});
+            let local = cpu_temperature_from_lhm_json(&payload);
+            assert_eq!(local, None);
+            assert_eq!(
+                cpu_temperature_with_fallback(local, &AtomicBool::new(false), || Some(54)),
+                Some(54)
+            );
+            assert_eq!(
+                cpu_temperature_with_fallback(local, &AtomicBool::new(true), || panic!(
+                    "cancelled"
+                )),
+                None
+            );
+        }
     }
 
     #[test]

@@ -1,10 +1,11 @@
-//! One bounded, persistent status-only child per UI process.
+//! One bounded, persistent status and quota child per UI process.
 use crate::language::Language;
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,11 +35,68 @@ pub struct Channel {
     cleanup_retry_at: Instant,
     pub input: Input,
 }
+#[derive(Debug)]
+pub enum QuotaReply {
+    Waiting,
+    Unsupported,
+    Sample { session: u64, payload: Value },
+}
+
+const UNSUPPORTED_REQUEST: &str = "ValueError: Unsupported status protocol request";
+
 struct Session {
     child: Child,
     frames: mpsc::Receiver<Result<Value, String>>,
     sequence: u64,
+    generation: u64,
+    quota_id: Option<u64>,
+    quota_show_qwen: Option<bool>,
+    quota_reply: Option<QuotaReply>,
+    quota_unsupported: bool,
 }
+impl Session {
+    fn accept_sequence(&mut self, response: &Value) -> Result<()> {
+        let sequence = response["sequence"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("Statussequenz fehlt"))?;
+        // Use the sequence instead of comparing Windows and WSL wall clocks.
+        if response["generated_unix_ms"].as_u64().is_none() {
+            bail!("Statuszeit fehlt");
+        }
+        if sequence <= self.sequence {
+            bail!("Veraltete Statusantwort");
+        }
+        self.sequence = sequence;
+        Ok(())
+    }
+
+    fn accept_quota(&mut self, response: &Value) -> bool {
+        let Some(id) = self.quota_id else {
+            return false;
+        };
+        let unsupported = response["error"].as_str() == Some(UNSUPPORTED_REQUEST);
+        // Older helpers reject the operation before copying its request id.
+        if response["version"] != 1
+            || (response["id"].as_u64() != Some(id)
+                && !(unsupported && response.get("id").is_some_and(Value::is_null)))
+        {
+            return false;
+        }
+        self.quota_id = None;
+        if unsupported {
+            self.quota_unsupported = true;
+        } else if self.accept_sequence(response).is_ok()
+            && let Some(payload) = response.get("quotas")
+        {
+            self.quota_reply = Some(QuotaReply::Sample {
+                session: self.generation,
+                payload: payload.clone(),
+            });
+        }
+        true
+    }
+}
+
 impl Channel {
     pub fn new(input: Input) -> Self {
         Self {
@@ -55,6 +113,91 @@ impl Channel {
     pub fn request(&mut self, key: String, command: Command) -> Result<Value> {
         self.request_with_timeout(key, command, REQUEST_TIMEOUT)
     }
+    pub fn poll_quotas(&mut self, show_qwen: bool) -> Result<QuotaReply> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(QuotaReply::Waiting);
+        };
+        if session.quota_id.is_some() {
+            match session.frames.try_recv() {
+                Ok(Ok(response)) if session.accept_quota(&response) => {}
+                Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.close();
+                    bail!("Ungültige Kontingentantwort");
+                }
+                Err(mpsc::TryRecvError::Empty) => return Ok(QuotaReply::Waiting),
+            }
+        }
+        if session.quota_unsupported {
+            if session.child.try_wait()?.is_some() {
+                bail!("Statuskanal geschlossen");
+            }
+            return Ok(QuotaReply::Unsupported);
+        }
+        if let Some(reply) = session.quota_reply.take() {
+            return Ok(reply);
+        }
+        self.send_quota(show_qwen)?;
+        Ok(QuotaReply::Waiting)
+    }
+
+    pub fn sync_quota_visibility(&mut self, preference: &AtomicBool) -> Result<()> {
+        let show_qwen = preference.load(Ordering::Acquire);
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        if session.quota_unsupported
+            || session.quota_show_qwen.is_none_or(|sent| sent == show_qwen)
+        {
+            return Ok(());
+        }
+
+        // The helper has one incoming queue slot. Wait for the previous frame
+        // before sending the new preference, independently of the UI poll.
+        if let Err(error) = Self::receive_pending_quota(session, REQUEST_TIMEOUT) {
+            self.close();
+            return Err(error);
+        }
+        let show_qwen = preference.load(Ordering::Acquire);
+        if !session.quota_unsupported && session.quota_show_qwen != Some(show_qwen) {
+            session.quota_reply = None;
+            self.send_quota(show_qwen)?;
+        }
+        Ok(())
+    }
+
+    fn receive_pending_quota(session: &mut Session, timeout: Duration) -> Result<()> {
+        if session.quota_id.is_some() {
+            let response = session
+                .frames
+                .recv_timeout(timeout)
+                .map_err(|error| anyhow!("Kontingentkanal antwortet nicht: {error}"))?
+                .map_err(|error| anyhow!(error))?;
+            if !session.accept_quota(&response) {
+                bail!("Ungültige Kontingentantwort");
+            }
+        }
+        Ok(())
+    }
+
+    fn send_quota(&mut self, show_qwen: bool) -> Result<()> {
+        let session = self.session.as_mut().unwrap();
+        self.id += 1;
+        let mut input = self.input.lock().unwrap();
+        if input.closing {
+            bail!("Statuskanal wird beendet");
+        }
+        let writer = input
+            .writer
+            .as_mut()
+            .ok_or_else(|| anyhow!("Statuskanal geschlossen"))?;
+        let frame = json!({"version":1,"op":"quotas","id":self.id,"show_qwen":show_qwen});
+        writeln!(writer, "{frame}")?;
+        writer.flush()?;
+        session.quota_id = Some(self.id);
+        session.quota_show_qwen = Some(show_qwen);
+        Ok(())
+    }
+
     fn request_with_timeout(
         &mut self,
         key: String,
@@ -100,7 +243,8 @@ impl Channel {
                     let mut buffer = [0; 4096];
                     while matches!(reader.read(&mut buffer), Ok(n) if n > 0) {}
                 });
-                let (tx, frames) = mpsc::sync_channel(2);
+                // At most one quota reply, one status reply, and the close acknowledgement.
+                let (tx, frames) = mpsc::sync_channel(3);
                 thread::spawn(move || {
                     let mut reader = BufReader::new(stdout);
                     loop {
@@ -127,8 +271,16 @@ impl Channel {
                     child,
                     frames,
                     sequence: 0,
+                    generation: self.id,
+                    quota_id: None,
+                    quota_show_qwen: None,
+                    quota_reply: None,
+                    quota_unsupported: false,
                 });
             }
+            let session = self.session.as_mut().unwrap();
+            let deadline = Instant::now() + timeout;
+            Self::receive_pending_quota(session, timeout)?;
             self.id += 1;
             {
                 let mut input = self.input.lock().unwrap();
@@ -146,10 +298,9 @@ impl Channel {
                 )?;
                 writer.flush()?;
             }
-            let session = self.session.as_mut().unwrap();
             let response = session
                 .frames
-                .recv_timeout(timeout)
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|e| anyhow!("Statuskanal antwortet nicht: {e}"))?
                 .map_err(|e| anyhow!(e))?;
             if response["version"] != 1 || response["id"].as_u64() != Some(self.id) {
@@ -158,20 +309,7 @@ impl Channel {
             if let Some(error) = response["error"].as_str() {
                 bail!("Status unbekannt: {error}");
             }
-            let sequence = response["sequence"]
-                .as_u64()
-                .ok_or_else(|| anyhow!("Statussequenz fehlt"))?;
-            // Freshness is enforced by the request id and the strictly growing
-            // sequence; comparing the Windows clock against the helper's WSL
-            // wall clock would misfire for the whole session whenever WSL time
-            // drifts after a host sleep.
-            if response["generated_unix_ms"].as_u64().is_none() {
-                bail!("Statuszeit fehlt");
-            }
-            if sequence <= session.sequence {
-                bail!("Veraltete Statusantwort");
-            }
-            session.sequence = sequence;
+            session.accept_sequence(&response)?;
             response
                 .get("status")
                 .cloned()
@@ -733,6 +871,54 @@ print(json.dumps({{'version':1,'closed':True}}),flush=True)
         assert!(c.session.is_none());
     }
     #[test]
+    fn quota_poll_eof_recovers_after_unverified_cleanup() {
+        let mut channel = channel();
+        let body = format!("if r['op']=='quotas': sys.exit(1)\n {VALID}");
+        channel.request("a".into(), helper(&body)).unwrap();
+        let generation = channel.session.as_ref().unwrap().generation;
+        assert!(matches!(
+            channel.poll_quotas(true).unwrap(),
+            QuotaReply::Waiting
+        ));
+        assert!(channel.session.as_ref().unwrap().quota_id.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match channel.poll_quotas(true) {
+                Err(_) => break,
+                Ok(QuotaReply::Waiting) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                reply => panic!("expected quota EOF, got {reply:?}"),
+            }
+        }
+        assert!(channel.session.is_none());
+        assert!(channel.input.lock().unwrap().writer.is_none());
+        assert!(channel.cleanup_failed);
+        assert!(channel.cleanup_retry_at > Instant::now());
+        assert!(channel.request("a".into(), helper(VALID)).is_err());
+        assert!(channel.session.is_none());
+
+        channel.cleanup_retry_at = Instant::now();
+        let healthy = "print(json.dumps({'version':1,'id':r['id'],'sequence':r['id'],'generated_unix_ms':1,r['op']:{'pid':os.getpid()}}),flush=True)";
+        let status = channel.request("a".into(), helper(healthy)).unwrap();
+        assert!(!channel.cleanup_failed);
+        assert!(matches!(
+            channel.poll_quotas(true).unwrap(),
+            QuotaReply::Waiting
+        ));
+        assert_eq!(
+            channel.request("a".into(), helper(healthy)).unwrap(),
+            status
+        );
+        let QuotaReply::Sample { session, payload } = channel.poll_quotas(true).unwrap() else {
+            panic!("expected a quota sample after recovery");
+        };
+        assert!(session > generation);
+        assert_eq!(payload["pid"], status["pid"]);
+    }
+
+    #[test]
     fn repeated_errors_back_off_but_never_stop_permanently() {
         let mut c = channel();
         let failure = "print(json.dumps({'version':1,'id':r['id'],'error':'test'}),flush=True)";
@@ -747,5 +933,91 @@ print(json.dumps({{'version':1,'closed':True}}),flush=True)
         c.retry_at = Instant::now();
         assert!(c.request("a".into(), helper(VALID)).is_ok());
         assert_eq!(c.failures, 0);
+    }
+
+    #[test]
+    fn quota_reply_can_arrive_before_status_on_the_same_channel() {
+        let mut channel = channel();
+        let body = "key=r['op']; print(json.dumps({'version':1,'id':r['id'],'sequence':r['id'],'generated_unix_ms':1,key:{'pid':os.getpid(),'show_qwen':r.get('show_qwen')}}),flush=True)";
+        let first = channel.request("a".into(), helper(body)).unwrap();
+        assert!(matches!(
+            channel.poll_quotas(true).unwrap(),
+            QuotaReply::Waiting
+        ));
+
+        let second = channel.request("a".into(), helper(body)).unwrap();
+        let QuotaReply::Sample { payload, .. } = channel.poll_quotas(true).unwrap() else {
+            panic!("expected the quota response queued before status");
+        };
+        assert_eq!(first["pid"], second["pid"]);
+        assert_eq!(first["pid"], payload["pid"]);
+        assert_eq!(payload["show_qwen"], true);
+    }
+
+    #[test]
+    fn hiding_qwen_updates_the_sampler_before_its_next_tick_with_a_reply_pending() {
+        let mut channel = channel();
+        let body = r#"if r['op']=='quotas':
+  if r['show_qwen']:
+   time.sleep(0.05)
+  visibility = r['show_qwen']
+  quota_requests = locals().get('quota_requests', 0) + 1
+  payload = {'show_qwen': visibility}
+ else:
+  payload = {'scheduled_qwen': locals().get('visibility', False),
+             'quota_requests': locals().get('quota_requests', 0)}
+ print(json.dumps({'version':1,'id':r['id'],'sequence':r['id'],
+                   'generated_unix_ms':1,r['op']:payload}),flush=True)"#;
+        let preference = AtomicBool::new(true);
+        assert_eq!(
+            channel.request("a".into(), helper(body)).unwrap()["quota_requests"],
+            0
+        );
+        channel.sync_quota_visibility(&preference).unwrap();
+        assert_eq!(
+            channel.request("a".into(), helper(body)).unwrap()["quota_requests"],
+            0
+        );
+
+        assert!(matches!(
+            channel.poll_quotas(true).unwrap(),
+            QuotaReply::Waiting
+        ));
+        assert!(channel.session.as_ref().unwrap().quota_id.is_some());
+        preference.store(false, Ordering::Release);
+        channel.sync_quota_visibility(&preference).unwrap();
+        channel.sync_quota_visibility(&preference).unwrap();
+
+        // Simulate the sampler's next tick before the UI makes any new poll.
+        let tick = channel.request("a".into(), helper(body)).unwrap();
+        assert_eq!(tick["scheduled_qwen"], false);
+        assert_eq!(tick["quota_requests"], 2);
+        let QuotaReply::Sample { payload, .. } = channel.poll_quotas(false).unwrap() else {
+            panic!("expected the reply for the updated visibility");
+        };
+        assert_eq!(payload["show_qwen"], false);
+    }
+
+    #[test]
+    fn old_helper_rejects_quotas_without_an_id_and_keeps_serving_status() {
+        let mut channel = channel();
+        let body = format!(
+            "if r['op']=='quotas': print(json.dumps({{'version':1,'id':None,'error':{UNSUPPORTED_REQUEST:?}}}),flush=True)\n else: {VALID}"
+        );
+        let first = channel.request("a".into(), helper(&body)).unwrap();
+        assert!(matches!(
+            channel.poll_quotas(false).unwrap(),
+            QuotaReply::Waiting
+        ));
+        channel
+            .sync_quota_visibility(&AtomicBool::new(true))
+            .unwrap();
+        let second = channel.request("a".into(), helper(&body)).unwrap();
+        assert!(matches!(
+            channel.poll_quotas(false).unwrap(),
+            QuotaReply::Unsupported
+        ));
+        assert_eq!(first["pid"], second["pid"]);
+        assert_eq!(channel.failures, 0);
     }
 }

@@ -2444,6 +2444,8 @@ pub struct QuotaSnapshot {
     pub has_throttle: bool,
     #[allow(dead_code)]
     pub last_updated: Option<Instant>,
+    #[cfg(any(windows, test))]
+    channel_sample: Option<(u64, u64)>,
 }
 
 impl Default for QuotaSnapshot {
@@ -2491,6 +2493,8 @@ impl QuotaSnapshot {
             providers,
             has_throttle,
             last_updated: Some(Instant::now()),
+            #[cfg(any(windows, test))]
+            channel_sample: None,
         }
     }
 
@@ -3271,6 +3275,14 @@ pub fn apply_codex_fetch_output(snapshot: &mut QuotaSnapshot, stdout: Option<&st
 }
 
 pub fn update_snapshot_with_claude_json(snapshot: &mut QuotaSnapshot, json_str: &str) {
+    update_snapshot_with_claude_json_at(snapshot, json_str, current_utc_epoch());
+}
+
+fn update_snapshot_with_claude_json_at(
+    snapshot: &mut QuotaSnapshot,
+    json_str: &str,
+    now_epoch: i64,
+) {
     let value = serde_json::from_str::<serde_json::Value>(json_str).ok();
     let claude = snapshot
         .providers
@@ -3286,7 +3298,6 @@ pub fn update_snapshot_with_claude_json(snapshot: &mut QuotaSnapshot, json_str: 
     claude.week_reset = None;
     claude.week_reset_epoch = None;
 
-    let now_epoch = current_utc_epoch();
     for (key, percent, reset, reset_epoch) in [
         (
             "five_hour",
@@ -3304,17 +3315,17 @@ pub fn update_snapshot_with_claude_json(snapshot: &mut QuotaSnapshot, json_str: 
         let Some(window) = value.as_ref().and_then(|value| value.get(key)) else {
             continue;
         };
+        let raw_epoch = window.get("resets_at").and_then(serde_json::Value::as_i64);
+        if raw_epoch.is_some_and(|epoch| epoch <= now_epoch) {
+            continue;
+        }
         *percent = window
             .get("used_percentage")
             .and_then(serde_json::Value::as_f64)
             .filter(|used| (0.0..=100.0).contains(used))
             .map(|used| (100.0 - used.round()).clamp(0.0, 100.0) as u8);
-        let valid_epoch = window
-            .get("resets_at")
-            .and_then(serde_json::Value::as_i64)
-            .filter(|epoch| *epoch > now_epoch);
-        *reset_epoch = valid_epoch;
-        *reset = valid_epoch.map(|epoch| codex_reset_epoch_to_local(epoch, key));
+        *reset_epoch = raw_epoch;
+        *reset = raw_epoch.map(|epoch| codex_reset_epoch_to_local(epoch, key));
     }
     claude.is_throttled = claude.week_percent == Some(0) || claude.five_hour_percent == Some(0);
     snapshot.has_throttle = snapshot.alarm_throttle();
@@ -3454,128 +3465,475 @@ pub fn update_snapshot_with_qwen_json(snapshot: &mut QuotaSnapshot, json_str: &s
     snapshot.last_updated = Some(Instant::now());
 }
 
+/// The fixed quota queries the tray ran before the status channel existed.
+/// Each variant starts exactly one embedded script. A channel response can
+/// only select from this list; it never brings a command of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LegacyQuota {
+    Codex,
+    Claude,
+    Agy,
+    Glm,
+    Qwen,
+}
+
+impl LegacyQuota {
+    /// Allowlist of embedded queries.
+    const ALL: [LegacyQuota; 5] = [
+        LegacyQuota::Codex,
+        LegacyQuota::Claude,
+        LegacyQuota::Agy,
+        LegacyQuota::Glm,
+        LegacyQuota::Qwen,
+    ];
+
+    /// Provider key of the channel response.
+    fn key(self) -> &'static str {
+        match self {
+            LegacyQuota::Codex => "codex",
+            LegacyQuota::Claude => "claude",
+            LegacyQuota::Agy => "agy",
+            LegacyQuota::Glm => "glm",
+            LegacyQuota::Qwen => "qwen",
+        }
+    }
+}
+
+/// Outcome of one finished quota response of the status channel.
+#[derive(Debug, PartialEq, Eq)]
+enum ChannelQuotaSample {
+    /// The watcher is still measuring; a later response carries the values.
+    Pending,
+    /// This session already applied the generation, or the response carries
+    /// no provider object. Nothing changes.
+    Unchanged,
+    /// The values are applied. The list names the embedded queries for
+    /// providers whose fetcher script is missing on this installation and
+    /// which the channel could not serve.
+    Measured(Vec<LegacyQuota>),
+}
+
+fn apply_channel_quotas_payload(
+    snapshot: &mut QuotaSnapshot,
+    session: u64,
+    payload: &serde_json::Value,
+    show_qwen: bool,
+) -> ChannelQuotaSample {
+    if payload["pending"] == true {
+        return ChannelQuotaSample::Pending;
+    }
+    if let Some(generation) = payload["quota_generation"]
+        .as_u64()
+        .filter(|&value| value > 0)
+        && snapshot.channel_sample != Some((session, generation))
+        && let Some(providers) = payload["providers"].as_object()
+    {
+        let read = |key: &str| providers.get(key).and_then(|value| value.as_str());
+        apply_provider_samples(snapshot, show_qwen, read);
+        snapshot.channel_sample = Some((session, generation));
+        let unserved = unserved_legacy_quotas(payload, show_qwen);
+        return ChannelQuotaSample::Measured(unserved);
+    }
+    ChannelQuotaSample::Unchanged
+}
+
+/// Embedded queries a measured generation leaves to this side. The optional
+/// `missing_fetchers` field lists only providers whose fetcher script file is
+/// absent; failed fetchers, oversized output and a hidden Qwen never appear
+/// there. A provider the channel answered is served, and a hidden Qwen stays
+/// hidden whatever the list says.
+fn unserved_legacy_quotas(payload: &serde_json::Value, show_qwen: bool) -> Vec<LegacyQuota> {
+    let Some(missing) = payload["missing_fetchers"].as_array() else {
+        return Vec::new();
+    };
+    let served = |quota: LegacyQuota| {
+        payload["providers"][quota.key()]
+            .as_str()
+            .is_some_and(|answer| !answer.trim().is_empty())
+    };
+    LegacyQuota::ALL
+        .into_iter()
+        .filter(|quota| legacy_quota_visible(*quota, show_qwen))
+        .filter(|quota| {
+            missing
+                .iter()
+                .any(|name| name.as_str() == Some(quota.key()))
+        })
+        .filter(|quota| !served(*quota))
+        .collect()
+}
+
+fn legacy_quota_visible(quota: LegacyQuota, show_qwen: bool) -> bool {
+    quota != LegacyQuota::Qwen || show_qwen
+}
+
+/// Command line of one embedded quota query inside the configured distro,
+/// with the same per-provider cap as QUOTA_FETCHER_TIMEOUTS in the watcher.
+fn legacy_quota_command(quota: LegacyQuota) -> (&'static [&'static str], std::time::Duration) {
+    use std::time::Duration;
+
+    match quota {
+        LegacyQuota::Codex => (
+            &[
+                "python3",
+                "-c",
+                include_str!("../tools/fetch_codex_quota.py"),
+            ],
+            Duration::from_secs(18),
+        ),
+        LegacyQuota::Claude => (
+            &[
+                "python3",
+                "-c",
+                include_str!("../tools/fetch_claude_quota.py"),
+                "--read",
+            ],
+            Duration::from_secs(15),
+        ),
+        LegacyQuota::Agy => (
+            &["python3", "-c", include_str!("../tools/fetch_agy_quota.py")],
+            Duration::from_secs(30),
+        ),
+        LegacyQuota::Glm => (
+            &["bash", "-c", include_str!("../tools/fetch_glm.sh")],
+            Duration::from_secs(12),
+        ),
+        LegacyQuota::Qwen => (
+            &[
+                "python3",
+                "-c",
+                include_str!("../tools/fetch_qwen_quota.py"),
+            ],
+            Duration::from_secs(20),
+        ),
+    }
+}
+
+/// Feeds one embedded query answer into the measurements. A failed query
+/// (`None`) keeps the last values of AGY and GLM, lets Codex and Claude run
+/// through their expiry handling and clears Qwen without a new timestamp,
+/// exactly as the channel samples do.
+#[cfg(any(windows, test))]
+fn apply_legacy_quota_output(
+    snapshot: &mut QuotaSnapshot,
+    quota: LegacyQuota,
+    output: Option<&str>,
+) {
+    match quota {
+        LegacyQuota::Codex => apply_codex_fetch_output(snapshot, output),
+        LegacyQuota::Claude => apply_claude_fetch_output(snapshot, output),
+        LegacyQuota::Agy => {
+            if let Some(json) = output {
+                update_snapshot_with_agy_json(snapshot, json);
+            }
+        }
+        LegacyQuota::Glm => {
+            if let Some(json) = output {
+                update_snapshot_with_glm_json(snapshot, json);
+            }
+        }
+        LegacyQuota::Qwen => {
+            let last_updated = snapshot.last_updated;
+            update_snapshot_with_qwen_json(snapshot, output.unwrap_or("null"));
+            snapshot.last_updated = last_updated;
+        }
+    }
+}
+
+/// Runs each requested visible provider once, with its own cap and the same
+/// absolute refresh deadline. Only the refresh worker applies the answers.
+#[cfg(any(windows, test))]
+fn run_legacy_quota_samples(
+    snapshot: &mut QuotaSnapshot,
+    quotas: &[LegacyQuota],
+    show_qwen: impl Fn() -> bool + Sync,
+    deadline: Instant,
+    now: impl Fn() -> Instant + Sync,
+    run: impl Fn(LegacyQuota, Instant) -> Option<String> + Sync,
+) {
+    if now() >= deadline {
+        return;
+    }
+    let answers = std::thread::scope(|scope| {
+        let mut queries = Vec::new();
+        // The fixed allowlist also bounds concurrency and deduplicates input.
+        for quota in LegacyQuota::ALL {
+            if !quotas.contains(&quota) || !legacy_quota_visible(quota, show_qwen()) {
+                continue;
+            }
+
+            let (now, show_qwen, run) = (&now, &show_qwen, &run);
+            let query = move || {
+                let started = now();
+                if started >= deadline || !legacy_quota_visible(quota, show_qwen()) {
+                    return None;
+                }
+                let query_deadline = deadline.min(started + legacy_quota_command(quota).1);
+                Some(run(quota, query_deadline))
+            };
+            // An OS thread start failure is a failed sample for this provider.
+            queries.push((
+                quota,
+                std::thread::Builder::new().spawn_scoped(scope, query),
+            ));
+        }
+
+        let mut answers = Vec::with_capacity(queries.len());
+        for (quota, worker) in queries {
+            let answer = match worker {
+                Ok(worker) => match worker.join() {
+                    Ok(Some(answer)) => answer,
+                    Ok(None) => continue,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                },
+                Err(_) => None,
+            };
+            answers.push((quota, answer));
+        }
+        answers
+    });
+    for (quota, answer) in answers {
+        apply_legacy_quota_output(snapshot, quota, answer.as_deref());
+    }
+}
+
+fn apply_provider_samples<'a>(
+    snapshot: &mut QuotaSnapshot,
+    show_qwen: bool,
+    read: impl Fn(&str) -> Option<&'a str>,
+) {
+    if let Some(agy) = read("agy") {
+        update_snapshot_with_agy_json(snapshot, agy);
+    }
+    if let Some(glm) = read("glm") {
+        update_snapshot_with_glm_json(snapshot, glm);
+    }
+    apply_codex_fetch_output(snapshot, read("codex"));
+    apply_claude_fetch_output(snapshot, read("claude"));
+    if show_qwen {
+        if let Some(qwen) = read("qwen") {
+            update_snapshot_with_qwen_json(snapshot, qwen);
+        } else {
+            let last_updated = snapshot.last_updated;
+            update_snapshot_with_qwen_json(snapshot, "null");
+            snapshot.last_updated = last_updated;
+        }
+    }
+}
+
 #[cfg(windows)]
-pub fn fetch_live_snapshot(current: &QuotaSnapshot, show_qwen: bool) -> QuotaSnapshot {
+pub fn fetch_live_snapshot(current: &QuotaSnapshot) -> QuotaSnapshot {
+    fetch_live_snapshot_with(
+        current,
+        || crate::backend::poll_quotas().ok(),
+        crate::backend::quota_show_qwen,
+        Instant::now,
+        std::thread::sleep,
+        fetch_legacy_quota_samples,
+    )
+}
+
+#[cfg(any(windows, test))]
+fn fetch_live_snapshot_with(
+    current: &QuotaSnapshot,
+    mut poll: impl FnMut() -> Option<crate::status_channel::QuotaReply>,
+    show_qwen: impl Fn() -> bool,
+    now: impl Fn() -> Instant,
+    mut sleep: impl FnMut(std::time::Duration),
+    run_legacy: impl Fn(&mut QuotaSnapshot, &[LegacyQuota], bool, Instant),
+) -> QuotaSnapshot {
+    use crate::status_channel::QuotaReply;
+    use std::time::Duration;
+
+    // One refresh keeps one total budget of 30 seconds: the wait for the
+    // channel and the embedded queries for missing fetcher scripts share it.
+    // Waiting breaks after 3 seconds if the channel has not replied; once the
+    // channel reports Pending (actively measuring), wait up to TOTAL_BUDGET
+    // for Measured/Unchanged and pass the remaining budget to legacy queries.
+    const INITIAL_WAIT: Duration = Duration::from_secs(3);
+    const TOTAL_BUDGET: Duration = Duration::from_secs(30);
+
+    let started = now();
+    let total_deadline = started + TOTAL_BUDGET;
+    let mut deadline = started + INITIAL_WAIT;
+    let mut updated = current.clone();
+    let mut unserved = Vec::new();
+    loop {
+        match poll() {
+            Some(QuotaReply::Waiting) => {}
+            Some(QuotaReply::Sample { session, payload }) => {
+                match apply_channel_quotas_payload(&mut updated, session, &payload, show_qwen()) {
+                    ChannelQuotaSample::Pending => deadline = total_deadline,
+                    ChannelQuotaSample::Unchanged => break,
+                    ChannelQuotaSample::Measured(unserved_now) => {
+                        unserved = unserved_now;
+                        break;
+                    }
+                }
+            }
+            Some(QuotaReply::Unsupported) => {
+                // Without any fetcher script the channel serves nothing.
+                run_legacy(&mut updated, &LegacyQuota::ALL, show_qwen(), total_deadline);
+                return updated;
+            }
+            None => break,
+        }
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            break;
+        }
+        // The channel mutex is released before waiting for the sampler.
+        sleep(remaining.min(Duration::from_millis(150)));
+    }
+    if !unserved.is_empty() {
+        // A partial installation: the channel values are already in the
+        // measurements, the missing providers follow from the embedded
+        // queries before the refresh reaches the UI.
+        run_legacy(&mut updated, &unserved, show_qwen(), total_deadline);
+    }
+    apply_codex_fetch_output(&mut updated, None);
+    apply_claude_fetch_output(&mut updated, None);
+    updated
+}
+
+/// Runs the embedded queries for `quotas` and feeds each answer into the
+/// measurements. Every provider starts at most once per call.
+#[cfg(windows)]
+fn fetch_legacy_quota_samples(
+    snapshot: &mut QuotaSnapshot,
+    quotas: &[LegacyQuota],
+    show_qwen: bool,
+    deadline: Instant,
+) {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut updated = current.clone();
-
-    let distro = crate::configuration::load().distro;
-
-    // 1. Fetch AGY accounts. The fetcher owns the llm-account contract and
-    // falls back to `agy -p /usage` itself when no account store exists.
-    let agy_json = Command::new("wsl.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .arg("-d")
-        .arg(&distro)
-        .arg("--exec")
-        .arg("python3")
-        .arg("-c")
-        .arg(include_str!("../tools/fetch_agy_quota.py"))
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success());
-    update_snapshot_with_agy_json(
-        &mut updated,
-        agy_json
-            .as_ref()
-            .map(|output| output.stdout.as_slice())
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .unwrap_or("null"),
+    if quotas.is_empty() {
+        return;
+    }
+    let config = crate::configuration::load();
+    run_legacy_quota_samples(
+        snapshot,
+        quotas,
+        || show_qwen && crate::backend::quota_show_qwen(),
+        deadline,
+        Instant::now,
+        |quota, query_deadline| {
+            let remaining = query_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            // Bound the Linux process group even if its Windows launcher is killed.
+            let timeout = format!("{:.9}s", remaining.as_secs_f64());
+            let mut command = Command::new("wsl.exe");
+            command
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-d",
+                    &config.distro,
+                    "--exec",
+                    "timeout",
+                    "-s",
+                    "KILL",
+                    &timeout,
+                ])
+                .args(legacy_quota_command(quota).0)
+                .args((quota == LegacyQuota::Agy).then_some(config.watcher_path.as_str()));
+            if quota == LegacyQuota::Qwen && !crate::backend::quota_show_qwen() {
+                return None;
+            }
+            run_legacy_quota_command(&mut command, query_deadline)
+        },
     );
+}
 
-    // 2. Fetch GLM
-    let mut glm_cmd = Command::new("wsl.exe");
-    glm_cmd
-        .creation_flags(CREATE_NO_WINDOW)
-        .arg("-d")
-        .arg(&distro)
-        .arg("--exec")
-        .arg("/home/simon/projects/herdr-night-watch/tools/fetch_glm.sh")
-        .stdin(std::process::Stdio::null());
+#[cfg(windows)]
+fn run_legacy_quota_command(
+    command: &mut std::process::Command,
+    deadline: Instant,
+) -> Option<String> {
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
 
-    if let Ok(output) = glm_cmd.output() {
-        if output.status.success() {
-            let json = String::from_utf8_lossy(&output.stdout);
-            update_snapshot_with_glm_json(&mut updated, &json);
-        }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            pipe: std::os::windows::io::RawHandle,
+            buffer: *mut u8,
+            buffer_size: u32,
+            bytes_read: *mut u32,
+            bytes_available: *mut u32,
+            bytes_left: *mut u32,
+        ) -> i32;
     }
 
-    let mut codex_cmd = Command::new("wsl.exe");
-    codex_cmd
-        .creation_flags(CREATE_NO_WINDOW)
-        .arg("-d")
-        .arg(&distro)
-        .arg("--exec")
-        .arg("python3")
-        .arg("-c")
-        .arg(include_str!("../tools/fetch_codex_quota.py"))
-        .stdin(std::process::Stdio::null());
-    let codex_json = codex_cmd
-        .output()
-        .ok()
-        .filter(|output| output.status.success());
-    apply_codex_fetch_output(
-        &mut updated,
-        codex_json
-            .as_ref()
-            .map(|output| output.stdout.as_slice())
-            .and_then(|bytes| std::str::from_utf8(bytes).ok()),
-    );
+    const MAX_STDOUT: usize = 64 * 1024;
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
 
-    let claude_json = Command::new("wsl.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .arg("-d")
-        .arg(&distro)
-        .arg("--exec")
-        .arg("python3")
-        .arg("-c")
-        .arg(include_str!("../tools/fetch_claude_quota.py"))
-        .arg("--read")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success());
-    apply_claude_fetch_output(
-        &mut updated,
-        claude_json
-            .as_ref()
-            .map(|output| output.stdout.as_slice())
-            .and_then(|bytes| std::str::from_utf8(bytes).ok()),
-    );
+    let result = (|| {
+        let mut stdout = child.stdout.take()?;
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 4096];
+        let mut eof = false;
+        while Instant::now() < deadline {
+            if !eof {
+                let mut available = 0;
+                // The handle stays open and this worker is its only reader.
+                // Read only buffered bytes so descendants cannot block cleanup.
+                let ok = unsafe {
+                    PeekNamedPipe(
+                        stdout.as_raw_handle(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut available,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    eof = std::io::Error::last_os_error().raw_os_error()
+                        == Some(ERROR_BROKEN_PIPE as i32);
+                    if !eof {
+                        return None;
+                    }
+                } else if available > 0 {
+                    if available as usize > MAX_STDOUT - bytes.len() {
+                        return None;
+                    }
+                    let count = (available as usize).min(buffer.len());
+                    stdout.read_exact(&mut buffer[..count]).ok()?;
+                    bytes.extend_from_slice(&buffer[..count]);
+                    continue;
+                }
+            }
 
-    // The inference key cannot query the QwenCloud billing gateway, so the
-    // fetcher uses console cookies and fails closed (no data, no card churn)
-    // when they are missing. Hidden providers skip the network entirely.
-    let qwen_json = if show_qwen {
-        Command::new("wsl.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .arg("-d")
-            .arg(&distro)
-            .arg("--exec")
-            .arg("python3")
-            .arg("-c")
-            .arg(include_str!("../tools/fetch_qwen_quota.py"))
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-    } else {
+            if eof && let Some(status) = child.try_wait().ok()? {
+                return (status.success() && Instant::now() < deadline)
+                    .then(|| String::from_utf8(bytes).ok())
+                    .flatten();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
         None
-    };
-    update_snapshot_with_qwen_json(
-        &mut updated,
-        qwen_json
-            .as_ref()
-            .map(|output| output.stdout.as_slice())
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .unwrap_or("null"),
-    );
-
-    updated
+    })();
+    if result.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 
 #[cfg(not(windows))]
@@ -3596,14 +3954,15 @@ pub fn fetch_live_snapshot(current: &QuotaSnapshot, show_qwen: bool) -> QuotaSna
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .unwrap_or("null"),
     );
-    if let Ok(output) =
-        std::process::Command::new("/home/simon/projects/herdr-night-watch/tools/fetch_glm.sh")
-            .output()
+    let (program, args) = legacy_quota_command(LegacyQuota::Glm)
+        .0
+        .split_first()
+        .expect("embedded GLM command");
+    if let Ok(output) = std::process::Command::new(program).args(args).output()
+        && output.status.success()
     {
-        if output.status.success() {
-            let json = String::from_utf8_lossy(&output.stdout);
-            update_snapshot_with_glm_json(&mut updated, &json);
-        }
+        let json = String::from_utf8_lossy(&output.stdout);
+        update_snapshot_with_glm_json(&mut updated, &json);
     }
     let codex_json = std::process::Command::new("python3")
         .arg("-c")
@@ -6729,6 +7088,60 @@ mod track56_pool_pacing_tests {
     }
 
     #[test]
+    fn expired_claude_zero_percent_window_does_not_rethrottle_when_reused_after_reset() {
+        let now = current_utc_epoch();
+        let five_hour_reset = now + 600;
+        let week_reset = now + 86_400;
+        let cached_claude_json = format!(
+            r#"{{"five_hour":{{"used_percentage":100.0,"resets_at":{five_hour_reset}}},"week":{{"used_percentage":20.0,"resets_at":{week_reset}}}}}"#
+        );
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+
+        // Active 0% window throttles before reset.
+        update_snapshot_with_claude_json_at(&mut snapshot, &cached_claude_json, now);
+        let claude = snapshot.get_card(ProviderId::Claude, None).unwrap();
+        assert_eq!(claude.five_hour_percent, Some(0));
+        assert_eq!(claude.week_percent, Some(80));
+        assert!(claude.is_throttled);
+        assert!(snapshot.has_throttle);
+
+        // Reusing the exact same payload at or after reset drops the expired 0% window.
+        for elapsed_now in [five_hour_reset, five_hour_reset + 1] {
+            update_snapshot_with_claude_json_at(&mut snapshot, &cached_claude_json, elapsed_now);
+            let claude = snapshot.get_card(ProviderId::Claude, None).unwrap();
+            assert_eq!(claude.five_hour_percent, None);
+            assert_eq!(claude.five_hour_reset, None);
+            assert_eq!(claude.five_hour_reset_epoch, None);
+            assert_eq!(claude.week_percent, Some(80));
+            assert!(!claude.is_throttled);
+            assert!(!snapshot.has_throttle);
+        }
+
+        // Channel reuse across generations with an already-elapsed 0% window stays unthrottled.
+        let past_reset = now - 1;
+        let payload = serde_json::json!({
+            "pending": false,
+            "quota_generation": 2,
+            "providers": {
+                "claude": format!(
+                    r#"{{"five_hour":{{"used_percentage":100.0,"resets_at":{past_reset}}},"week":{{"used_percentage":15.0,"resets_at":{week_reset}}}}}"#
+                )
+            }
+        });
+        assert_eq!(
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, false),
+            ChannelQuotaSample::Measured(Vec::new())
+        );
+        let claude = snapshot.get_card(ProviderId::Claude, None).unwrap();
+        assert_eq!(claude.five_hour_percent, None);
+        assert_eq!(claude.five_hour_reset, None);
+        assert_eq!(claude.five_hour_reset_epoch, None);
+        assert_eq!(claude.week_percent, Some(85));
+        assert!(!claude.is_throttled);
+        assert!(!snapshot.has_throttle);
+    }
+
+    #[test]
     fn fresh_cycles_without_burn_history_use_estimate_instead_of_confirmed_green_coverage() {
         let now = current_utc_epoch();
         let reset_in = |days: f32| iso_for_test(now + (days * 86_400.0) as i64);
@@ -6776,5 +7189,842 @@ mod track56_pool_pacing_tests {
         assert_eq!(reach.runway_days, 0.0);
         assert!(!reach.covered);
         assert_eq!(reach.tone(), PoolTone::Critical);
+    }
+
+    #[test]
+    fn pending_channel_sample_preserves_observations_and_freshness() {
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let payload = serde_json::json!({
+            "pending": true, "quota_generation": 0, "providers": {}
+        });
+        let initial_timestamp = snapshot.last_updated;
+        assert_eq!(
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, false),
+            ChannelQuotaSample::Pending
+        );
+        assert_eq!(snapshot.last_updated, initial_timestamp);
+        assert_eq!(snapshot.channel_sample, None);
+        for provider in [ProviderId::Codex, ProviderId::Claude] {
+            let card = snapshot.get(provider).unwrap();
+            assert_eq!(card.five_hour_percent, None);
+            assert_eq!(card.week_percent, None);
+        }
+        update_snapshot_with_claude_json(
+            &mut snapshot,
+            r#"{"five_hour":{"used_percentage":37,"resets_at":4102444800}}"#,
+        );
+        let updated_at = snapshot.last_updated;
+        assert_eq!(
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, false),
+            ChannelQuotaSample::Pending
+        );
+        assert_eq!(snapshot.last_updated, updated_at);
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().five_hour_percent,
+            Some(63)
+        );
+    }
+
+    #[test]
+    fn channel_sample_uses_fetcher_values_and_deduplicates_within_session() {
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let mut payload = serde_json::json!({
+            "pending": false,
+            "quota_generation": 1,
+            "providers": {
+                "codex": r#"{"week":{"remaining_percent":28,"consumed_percent":72,"reset_epoch":4102444800,"source":"app_server"}}"#,
+                "claude": r#"{"week":{"used_percentage":6,"resets_at":4102444800}}"#
+            }
+        });
+        assert_eq!(
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, false),
+            ChannelQuotaSample::Measured(vec![])
+        );
+        assert_eq!(
+            snapshot.get(ProviderId::Codex).unwrap().week_percent,
+            Some(28)
+        );
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().week_percent,
+            Some(94)
+        );
+
+        let updated_at = snapshot.last_updated;
+        payload["providers"]["claude"] =
+            r#"{"week":{"used_percentage":17,"resets_at":4102444800}}"#.into();
+        assert_eq!(
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, false),
+            ChannelQuotaSample::Unchanged
+        );
+        assert_eq!(snapshot.last_updated, updated_at);
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().week_percent,
+            Some(94)
+        );
+
+        assert_eq!(
+            apply_channel_quotas_payload(&mut snapshot, 2, &payload, false),
+            ChannelQuotaSample::Measured(vec![])
+        );
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().week_percent,
+            Some(83)
+        );
+    }
+
+    const CODEX_CHANNEL_JSON: &str = r#"{"week":{"remaining_percent":28,"consumed_percent":72,"reset_epoch":4102444800,"source":"app_server"}}"#;
+    const CLAUDE_CHANNEL_JSON: &str = r#"{"week":{"used_percentage":6.0,"resets_at":4102444800}}"#;
+
+    /// Mirrors one refresh: the channel generation is applied, then the
+    /// embedded queries it leaves open answer through `answer`.
+    fn refresh_with_channel_generation(
+        snapshot: &mut QuotaSnapshot,
+        session: u64,
+        payload: &serde_json::Value,
+        show_qwen: bool,
+        answer: impl Fn(LegacyQuota) -> Option<String> + Sync,
+        started: &mut Vec<LegacyQuota>,
+    ) -> ChannelQuotaSample {
+        let sample = apply_channel_quotas_payload(snapshot, session, payload, show_qwen);
+        if let ChannelQuotaSample::Measured(unserved) = &sample {
+            let calls = std::sync::Mutex::new(Vec::new());
+            run_legacy_quota_samples(
+                snapshot,
+                unserved,
+                || show_qwen,
+                Instant::now() + std::time::Duration::from_secs(30),
+                Instant::now,
+                |quota, _| {
+                    calls.lock().unwrap().push(quota);
+                    answer(quota)
+                },
+            );
+            let mut calls = calls.into_inner().unwrap();
+            calls.sort_unstable();
+            started.extend(calls);
+        }
+        sample
+    }
+
+    #[test]
+    fn partial_installation_supplements_only_missing_providers_once_per_generation() {
+        // Nur fetch_agy_quota.py liegt neben dem Helfer; Codex und Claude
+        // fehlen als Skript und kommen aus den eingebetteten Abfragen.
+        let agy = r#"{"version":1,"active_account":"acc2","pooled_count":1,"pool_next_refill_epoch":null,"accounts":[{"id":"acc2","label":"privat","email":"privat@example.invalid","is_active":true,"auth_state":"ok","five_hour_pct":88,"five_hour_reset":null,"week_pct":97,"week_reset":"2026-12-02T11:12:28Z"}]}"#;
+        let mut payload = serde_json::json!({
+            "pending": false,
+            "quota_generation": 7,
+            "missing_fetchers": ["codex", "claude"],
+            "providers": {"agy": agy, "codex": null, "claude": null}
+        });
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let mut started = Vec::new();
+        let answer = |quota| match quota {
+            LegacyQuota::Codex => Some(CODEX_CHANNEL_JSON.to_string()),
+            LegacyQuota::Claude => Some(CLAUDE_CHANNEL_JSON.to_string()),
+            other => panic!("keine eingebettete Abfrage für {other:?} erwartet"),
+        };
+        let sample =
+            refresh_with_channel_generation(&mut snapshot, 1, &payload, true, answer, &mut started);
+        assert_eq!(
+            sample,
+            ChannelQuotaSample::Measured(vec![LegacyQuota::Codex, LegacyQuota::Claude])
+        );
+        assert_eq!(started, [LegacyQuota::Codex, LegacyQuota::Claude]);
+        assert_eq!(
+            snapshot.get(ProviderId::Codex).unwrap().week_percent,
+            Some(28)
+        );
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().week_percent,
+            Some(94)
+        );
+        assert_eq!(
+            snapshot
+                .get_card(ProviderId::Agy, Some("acc2"))
+                .unwrap()
+                .week_percent,
+            Some(97)
+        );
+
+        // Dieselbe Generation: nichts ändert sich, nichts startet erneut.
+        let measured_at = snapshot.last_updated;
+        let sample =
+            refresh_with_channel_generation(&mut snapshot, 1, &payload, true, answer, &mut started);
+        assert_eq!(sample, ChannelQuotaSample::Unchanged);
+        assert_eq!(started.len(), 2);
+        assert_eq!(snapshot.last_updated, measured_at);
+
+        // Die nächste Generation ergänzt erneut, jedes genau einmal.
+        payload["quota_generation"] = 8.into();
+        let sample =
+            refresh_with_channel_generation(&mut snapshot, 1, &payload, true, answer, &mut started);
+        assert_eq!(
+            sample,
+            ChannelQuotaSample::Measured(vec![LegacyQuota::Codex, LegacyQuota::Claude])
+        );
+        assert_eq!(
+            started,
+            [
+                LegacyQuota::Codex,
+                LegacyQuota::Claude,
+                LegacyQuota::Codex,
+                LegacyQuota::Claude
+            ]
+        );
+
+        // Eine neue Sitzung zählt jede Generation erneut.
+        let sample =
+            refresh_with_channel_generation(&mut snapshot, 2, &payload, true, answer, &mut started);
+        assert_eq!(
+            sample,
+            ChannelQuotaSample::Measured(vec![LegacyQuota::Codex, LegacyQuota::Claude])
+        );
+        assert_eq!(started.len(), 6);
+    }
+
+    #[test]
+    fn complete_installation_reads_every_provider_from_the_channel() {
+        let mut payload = serde_json::json!({
+            "pending": false,
+            "quota_generation": 1,
+            "providers": {"codex": CODEX_CHANNEL_JSON, "claude": CLAUDE_CHANNEL_JSON}
+        });
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let mut started = Vec::new();
+        let sample = refresh_with_channel_generation(
+            &mut snapshot,
+            1,
+            &payload,
+            true,
+            |_| panic!("keine eingebettete Abfrage bei vollständiger Installation"),
+            &mut started,
+        );
+        assert_eq!(sample, ChannelQuotaSample::Measured(vec![]));
+        assert!(started.is_empty());
+        assert_eq!(
+            snapshot.get(ProviderId::Codex).unwrap().week_percent,
+            Some(28)
+        );
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().week_percent,
+            Some(94)
+        );
+
+        // Ein ohne Skriptdateien gemeldeter Anbieter mit Kanalantwort bleibt
+        // bedient und startet kein zweites Mal.
+        payload["quota_generation"] = 2.into();
+        payload["missing_fetchers"] = serde_json::json!(["codex", "claude"]).into();
+        payload["providers"]["claude"] = serde_json::json!("   ").into();
+        let sample = refresh_with_channel_generation(
+            &mut snapshot,
+            1,
+            &payload,
+            true,
+            |_| Some(CLAUDE_CHANNEL_JSON.to_string()),
+            &mut started,
+        );
+        assert_eq!(
+            sample,
+            ChannelQuotaSample::Measured(vec![LegacyQuota::Claude])
+        );
+        assert_eq!(started, [LegacyQuota::Claude]);
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().week_percent,
+            Some(94)
+        );
+    }
+
+    #[test]
+    fn missing_fetchers_is_optional_and_only_known_names_select_a_query() {
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        for (round, without_field) in [
+            serde_json::json!({"pending": false, "quota_generation": 1, "providers": {}}),
+            serde_json::json!({"pending": false, "quota_generation": 1, "providers": {}, "missing_fetchers": null}),
+            serde_json::json!({"pending": false, "quota_generation": 1, "providers": {}, "missing_fetchers": "codex"}),
+            serde_json::json!({"pending": false, "quota_generation": 1, "providers": {}, "missing_fetchers": {"codex": true}}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut started = Vec::new();
+            // Jede Runde braucht eine neue Sitzung, weil die Generation gleich bleibt.
+            let session = u64::try_from(round + 1).expect("Sitzungsnummer");
+            assert_eq!(
+                refresh_with_channel_generation(
+                    &mut snapshot,
+                    session,
+                    &without_field,
+                    true,
+                    |_| None,
+                    &mut started
+                ),
+                ChannelQuotaSample::Measured(vec![]),
+                "Payload ohne Liste: {without_field}"
+            );
+            assert!(started.is_empty());
+        }
+        let listed = serde_json::json!({
+            "pending": false,
+            "quota_generation": 2,
+            "missing_fetchers": [42, null, {"name": "codex"}, "unknown", "codex", "codex", "glm"],
+            "providers": {"codex": "", "glm": " "}
+        });
+        let mut started = Vec::new();
+        assert_eq!(
+            refresh_with_channel_generation(
+                &mut snapshot,
+                2,
+                &listed,
+                true,
+                |_| None,
+                &mut started
+            ),
+            ChannelQuotaSample::Measured(vec![LegacyQuota::Codex, LegacyQuota::Glm])
+        );
+        assert_eq!(started, [LegacyQuota::Codex, LegacyQuota::Glm]);
+        // Fehlgeschlagene Abfragen: die letzten Werte bleiben stehen.
+        assert_eq!(
+            snapshot.get(ProviderId::Glm).unwrap().week_percent,
+            Some(75)
+        );
+    }
+
+    #[test]
+    fn pending_generation_with_missing_fetchers_starts_nothing() {
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let payload = serde_json::json!({
+            "pending": true,
+            "quota_generation": 0,
+            "missing_fetchers": ["codex", "claude", "qwen"],
+            "providers": {}
+        });
+        let mut started = Vec::new();
+        let initial_timestamp = snapshot.last_updated;
+        assert_eq!(
+            refresh_with_channel_generation(
+                &mut snapshot,
+                1,
+                &payload,
+                true,
+                |_| None,
+                &mut started
+            ),
+            ChannelQuotaSample::Pending
+        );
+        assert!(started.is_empty());
+        assert_eq!(snapshot.channel_sample, None);
+        assert_eq!(snapshot.last_updated, initial_timestamp);
+    }
+
+    #[test]
+    fn hidden_qwen_is_never_supplemented() {
+        let mut payload = serde_json::json!({
+            "pending": false,
+            "quota_generation": 3,
+            "missing_fetchers": ["qwen", "codex"],
+            "providers": {"qwen": null, "codex": null}
+        });
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let mut started = Vec::new();
+        let sample = refresh_with_channel_generation(
+            &mut snapshot,
+            1,
+            &payload,
+            false,
+            |quota| match quota {
+                LegacyQuota::Codex => None,
+                other => panic!("eingebettete Abfrage für {other:?} trotz verborgenem Qwen"),
+            },
+            &mut started,
+        );
+        assert_eq!(
+            sample,
+            ChannelQuotaSample::Measured(vec![LegacyQuota::Codex])
+        );
+        assert_eq!(started, [LegacyQuota::Codex]);
+        assert_eq!(snapshot.get(ProviderId::Qwen).unwrap().week_percent, None);
+
+        let calls = std::sync::Mutex::new(Vec::new());
+        run_legacy_quota_samples(
+            &mut snapshot,
+            &[LegacyQuota::Qwen, LegacyQuota::Codex],
+            || false,
+            Instant::now() + std::time::Duration::from_secs(30),
+            Instant::now,
+            |quota, _| {
+                calls.lock().unwrap().push(quota);
+                Some(CODEX_CHANNEL_JSON.to_string())
+            },
+        );
+        assert_eq!(calls.into_inner().unwrap(), [LegacyQuota::Codex]);
+
+        // Qwen becomes hidden after selection, before its worker starts it.
+        let visibility_checks = std::sync::atomic::AtomicUsize::new(0);
+        run_legacy_quota_samples(
+            &mut snapshot,
+            &[LegacyQuota::Qwen],
+            || visibility_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0,
+            Instant::now() + std::time::Duration::from_secs(30),
+            Instant::now,
+            |quota, _| panic!("embedded query for hidden {quota:?}"),
+        );
+        assert_eq!(visibility_checks.into_inner(), 2);
+
+        // Eingeblendet: Qwen fehlt als Skript und kommt aus der eingebetteten Abfrage.
+        payload["quota_generation"] = 4.into();
+        started.clear();
+        let sample = refresh_with_channel_generation(
+            &mut snapshot,
+            1,
+            &payload,
+            true,
+            |quota| {
+                Some(match quota {
+                LegacyQuota::Codex => CODEX_CHANNEL_JSON.to_string(),
+                LegacyQuota::Qwen => r#"{"five_hour":{"remaining_percent":60},"month":{"remaining_percent":70,"reset_epoch":4102444800,"cycle_days":30}}"#.to_string(),
+                other => panic!("keine eingebettete Abfrage für {other:?} erwartet"),
+            })
+            },
+            &mut started,
+        );
+        assert_eq!(
+            sample,
+            ChannelQuotaSample::Measured(vec![LegacyQuota::Codex, LegacyQuota::Qwen])
+        );
+        assert_eq!(started, [LegacyQuota::Codex, LegacyQuota::Qwen]);
+        assert_eq!(
+            snapshot.get(ProviderId::Qwen).unwrap().week_percent,
+            Some(70)
+        );
+        assert_eq!(
+            snapshot.get(ProviderId::Qwen).unwrap().five_hour_percent,
+            Some(60)
+        );
+    }
+
+    #[test]
+    fn failed_embedded_queries_keep_the_previous_measurements() {
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        apply_codex_fetch_output(&mut snapshot, Some(CODEX_CHANNEL_JSON));
+        apply_claude_fetch_output(&mut snapshot, Some(CLAUDE_CHANNEL_JSON));
+        let measured_at = snapshot.last_updated;
+        let payload = serde_json::json!({
+            "pending": false,
+            "quota_generation": 5,
+            "missing_fetchers": ["codex", "claude", "agy", "glm", "qwen"],
+            "providers": {"codex": null, "claude": null, "agy": null, "glm": null, "qwen": null}
+        });
+        let mut started = Vec::new();
+        let sample = refresh_with_channel_generation(
+            &mut snapshot,
+            1,
+            &payload,
+            true,
+            |_| None,
+            &mut started,
+        );
+        assert_eq!(
+            sample,
+            ChannelQuotaSample::Measured(vec![
+                LegacyQuota::Codex,
+                LegacyQuota::Claude,
+                LegacyQuota::Agy,
+                LegacyQuota::Glm,
+                LegacyQuota::Qwen
+            ])
+        );
+        assert_eq!(started.len(), 5);
+        // Ein Fehlschlag tarnt sich nicht als frische Messung.
+        assert_eq!(snapshot.last_updated, measured_at);
+        assert_eq!(snapshot.get(ProviderId::Qwen).unwrap().week_percent, None);
+        assert_eq!(
+            snapshot.get(ProviderId::Codex).unwrap().week_percent,
+            Some(28)
+        );
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().week_percent,
+            Some(94)
+        );
+        assert_eq!(
+            snapshot.get(ProviderId::Agy).unwrap().week_percent,
+            Some(100)
+        );
+        assert_eq!(
+            snapshot.get(ProviderId::Glm).unwrap().week_percent,
+            Some(75)
+        );
+    }
+
+    #[test]
+    fn every_embedded_query_uses_its_fixed_script() {
+        for quota in LegacyQuota::ALL {
+            let (arguments, cap) = legacy_quota_command(quota);
+            let script = match quota {
+                LegacyQuota::Codex => include_str!("../tools/fetch_codex_quota.py"),
+                LegacyQuota::Claude => include_str!("../tools/fetch_claude_quota.py"),
+                LegacyQuota::Agy => include_str!("../tools/fetch_agy_quota.py"),
+                LegacyQuota::Glm => include_str!("../tools/fetch_glm.sh"),
+                LegacyQuota::Qwen => include_str!("../tools/fetch_qwen_quota.py"),
+            };
+            let expected_cap_secs = match quota {
+                LegacyQuota::Codex => 18,
+                LegacyQuota::Claude => 15,
+                LegacyQuota::Agy => 30,
+                LegacyQuota::Glm => 12,
+                LegacyQuota::Qwen => 20,
+            };
+            let interpreter = if quota == LegacyQuota::Glm {
+                "bash"
+            } else {
+                "python3"
+            };
+            assert_eq!(arguments[..3], [interpreter, "-c", script], "{quota:?}");
+            assert_eq!(
+                cap,
+                std::time::Duration::from_secs(expected_cap_secs),
+                "{quota:?}"
+            );
+        }
+        assert_eq!(
+            legacy_quota_command(LegacyQuota::Claude).0.last(),
+            Some(&"--read")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn embedded_agy_finds_tools_beside_configured_watcher_directory() {
+        let checkout =
+            std::env::temp_dir().join(format!("hnw checkout '$(); {}", std::process::id()));
+        std::fs::create_dir(&checkout).unwrap();
+        let tools = checkout.join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::create_dir(checkout.join("watcher")).unwrap();
+        std::fs::write(
+            tools.join("llm_account.py"),
+            r#"
+ACTIVE = "active"
+ADAPTERS = {"agy": None}
+def load_registry():
+    return {"providers": {"agy": {"slots": [{"state": ACTIVE}]}}}
+def fetch_provider_status(adapter, *, write_quotas):
+    return {"providers": {"agy": {"primary_lane": "gem", "accounts": [],
+        "active_account": "fixture",
+        "effective": {"lanes": {"gem": {"pooled_count": 1}}}}}}
+"#,
+        )
+        .unwrap();
+        let (arguments, _) = legacy_quota_command(LegacyQuota::Agy);
+        let output = std::process::Command::new("/usr/bin/python3")
+            .arg("-I")
+            .args(&arguments[1..])
+            .arg(checkout.join("watcher/herdr-night-watch.py"))
+            .env_clear()
+            .env("HOME", &checkout)
+            .output();
+        std::fs::remove_dir_all(&checkout).unwrap();
+        let output = output.expect("run embedded AGY script against the fixture");
+        assert!(output.status.success());
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["active_account"], "fixture");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_glm_fetcher_uses_embedded_script() {
+        let payload = serde_json::json!({
+            "quota_generation": 1,
+            "providers": {"glm": null},
+            "missing_fetchers": ["glm"]
+        });
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let ChannelQuotaSample::Measured(unserved) =
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, false)
+        else {
+            panic!("expected missing embedded GLM query");
+        };
+        assert_eq!(unserved, [LegacyQuota::Glm]);
+
+        let started = Instant::now();
+        run_legacy_quota_samples(
+            &mut snapshot,
+            &unserved,
+            || false,
+            started + std::time::Duration::from_secs(30),
+            || started,
+            |quota, _| {
+                let (arguments, _) = legacy_quota_command(quota);
+                assert_eq!(arguments[0], "bash");
+                // Neither the script nor curl can read host credentials or
+                // find an external executable in this shell.
+                let output = std::process::Command::new("/bin/bash")
+                    .args(&arguments[1..])
+                    .current_dir("/")
+                    .env_clear()
+                    .env("HOME", "/dev/null")
+                    .env("PATH", "/dev/null")
+                    .env("ZAI_API_KEY", "fixture")
+                    .env(
+                        "BASH_FUNC_curl%%",
+                        r#"() { printf '%s' '{"data":{"limits":[{"type":"TIME_LIMIT","percentage":37}]}}'; }"#,
+                    )
+                    .output()
+                    .expect("run embedded GLM script");
+                assert!(output.status.success());
+                Some(String::from_utf8(output.stdout).expect("GLM JSON"))
+            },
+        );
+        assert_eq!(snapshot.get(ProviderId::Glm).unwrap().week_percent, Some(63));
+    }
+
+    #[test]
+    fn without_any_fetcher_script_each_visible_provider_runs_once() {
+        let started = Instant::now();
+        let deadline = started + std::time::Duration::from_secs(30);
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let mut requested = LegacyQuota::ALL.to_vec();
+        requested.extend(LegacyQuota::ALL);
+        for show_qwen in [true, false] {
+            let expected: Vec<_> = LegacyQuota::ALL
+                .into_iter()
+                .filter(|quota| legacy_quota_visible(*quota, show_qwen))
+                .collect();
+            let calls = std::sync::Mutex::new(Vec::new());
+            run_legacy_quota_samples(
+                &mut snapshot,
+                &requested,
+                || show_qwen,
+                deadline,
+                || started,
+                |quota, _| {
+                    calls.lock().unwrap().push(quota);
+                    Some(match quota {
+                        LegacyQuota::Codex => CODEX_CHANNEL_JSON.to_string(),
+                        LegacyQuota::Claude => CLAUDE_CHANNEL_JSON.to_string(),
+                        _ => "null".to_string(),
+                    })
+                },
+            );
+            let mut calls = calls.into_inner().unwrap();
+            calls.sort_unstable();
+            assert_eq!(calls, expected);
+        }
+    }
+
+    #[test]
+    fn embedded_queries_have_independent_caps_and_one_absolute_deadline() {
+        use std::time::Duration;
+
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let started = Instant::now();
+        let budgets = |deadline, snapshot: &mut QuotaSnapshot| {
+            let budgets = std::sync::Mutex::new(Vec::new());
+            run_legacy_quota_samples(
+                snapshot,
+                &LegacyQuota::ALL,
+                || true,
+                deadline,
+                || started,
+                |quota, deadline| {
+                    budgets
+                        .lock()
+                        .unwrap()
+                        .push((quota, deadline.duration_since(started)));
+                    None
+                },
+            );
+            let mut budgets = budgets.into_inner().unwrap();
+            budgets.sort_unstable();
+            budgets
+        };
+
+        assert_eq!(
+            budgets(started + Duration::from_secs(30), &mut snapshot),
+            [
+                (LegacyQuota::Codex, Duration::from_secs(18)),
+                (LegacyQuota::Claude, Duration::from_secs(15)),
+                (LegacyQuota::Agy, Duration::from_secs(30)),
+                (LegacyQuota::Glm, Duration::from_secs(12)),
+                (LegacyQuota::Qwen, Duration::from_secs(20)),
+            ]
+        );
+        let remaining = Duration::from_secs(2);
+        assert_eq!(
+            budgets(started + remaining, &mut snapshot),
+            LegacyQuota::ALL.map(|quota| (quota, remaining))
+        );
+        assert!(budgets(started, &mut snapshot).is_empty());
+        assert!(budgets(started - Duration::from_secs(5), &mut snapshot).is_empty());
+    }
+
+    #[test]
+    fn partial_installation_accepts_qwen_after_nine_seconds_with_three_slow_queries() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        let payload = serde_json::json!({
+            "quota_generation": 1,
+            "providers": {"glm": "{}"},
+            "missing_fetchers": ["codex", "claude", "agy", "qwen"]
+        });
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let ChannelQuotaSample::Measured(unserved) =
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, true)
+        else {
+            panic!("expected missing embedded queries");
+        };
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(30);
+        let fallback_start = started + Duration::from_secs(1);
+        let calls = Mutex::new(Vec::new());
+        let all_running = Condvar::new();
+        run_legacy_quota_samples(
+            &mut snapshot,
+            &unserved,
+            || true,
+            deadline,
+            || fallback_start,
+            |quota, query_deadline| {
+                let mut calls = calls.lock().unwrap();
+                calls.push((quota, query_deadline.duration_since(fallback_start)));
+                all_running.notify_all();
+                // All four calls must be in flight before any may complete.
+                let (calls, _) = all_running
+                    .wait_timeout_while(calls, Duration::from_secs(5), |calls| calls.len() < 4)
+                    .unwrap();
+                assert_eq!(calls.len(), 4);
+                let response_at = fallback_start + Duration::from_secs(9);
+                (quota == LegacyQuota::Qwen && response_at <= query_deadline).then(|| {
+                    r#"{"month":{"remaining_percent":70,"reset_epoch":4102444800,"cycle_days":30}}"#
+                        .to_string()
+                })
+            },
+        );
+
+        let mut calls = calls.into_inner().unwrap();
+        calls.sort_unstable();
+        assert_eq!(
+            calls,
+            [
+                (LegacyQuota::Codex, Duration::from_secs(18)),
+                (LegacyQuota::Claude, Duration::from_secs(15)),
+                (LegacyQuota::Agy, Duration::from_secs(29)),
+                (LegacyQuota::Qwen, Duration::from_secs(20)),
+            ]
+        );
+        assert_eq!(
+            snapshot.get(ProviderId::Qwen).unwrap().week_percent,
+            Some(70)
+        );
+        assert_eq!(
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, true),
+            ChannelQuotaSample::Unchanged
+        );
+    }
+
+    #[test]
+    fn pending_channel_waits_past_initial_deadline_and_runs_missing_fallback_in_same_refresh() {
+        use crate::status_channel::QuotaReply;
+        use std::cell::{Cell, RefCell};
+        use std::time::Duration;
+
+        let baseline = QuotaSnapshot::measured_baseline();
+        let started = Instant::now();
+
+        // Pure Waiting without a channel reply still aborts after 3 seconds.
+        let waiting_clock = Cell::new(started);
+        let _ = fetch_live_snapshot_with(
+            &baseline,
+            || Some(QuotaReply::Waiting),
+            || false,
+            || waiting_clock.get(),
+            |step| waiting_clock.set(waiting_clock.get() + step),
+            |_, _, _, _| panic!("legacy fallback must not run without Measured"),
+        );
+        assert_eq!(
+            waiting_clock.get().duration_since(started),
+            Duration::from_secs(3)
+        );
+
+        // Once Pending is observed, the wait continues within the 30s TOTAL_BUDGET
+        // even across subsequent Waiting polls, and runs the missing GLM fallback
+        // in the same refresh.
+        let pending_payload = serde_json::json!({
+            "pending": true,
+            "quota_generation": 0,
+            "providers": {}
+        });
+        let agy = r#"{"version":1,"active_account":"acc2","pooled_count":1,"pool_next_refill_epoch":null,"accounts":[{"id":"acc2","label":"privat","email":"privat@example.invalid","is_active":true,"auth_state":"ok","five_hour_pct":88,"five_hour_reset":null,"week_pct":97,"week_reset":"2026-12-02T11:12:28Z"}]}"#;
+        let measured_payload = serde_json::json!({
+            "pending": false,
+            "quota_generation": 1,
+            "missing_fetchers": ["glm"],
+            "providers": {"agy": agy, "glm": null}
+        });
+
+        let clock = Cell::new(started);
+        let poll_count = Cell::new(0usize);
+        let legacy_calls: RefCell<Vec<(Vec<LegacyQuota>, Duration)>> = RefCell::new(Vec::new());
+        let updated = fetch_live_snapshot_with(
+            &baseline,
+            || {
+                let n = poll_count.get();
+                poll_count.set(n + 1);
+                let elapsed = clock.get().duration_since(started);
+                if n == 0 {
+                    Some(QuotaReply::Sample {
+                        session: 1,
+                        payload: pending_payload.clone(),
+                    })
+                } else if elapsed < Duration::from_secs(5) {
+                    Some(QuotaReply::Waiting)
+                } else {
+                    Some(QuotaReply::Sample {
+                        session: 1,
+                        payload: measured_payload.clone(),
+                    })
+                }
+            },
+            || false,
+            || clock.get(),
+            |step| clock.set(clock.get() + step),
+            |snapshot, quotas, show_qwen, deadline| {
+                legacy_calls
+                    .borrow_mut()
+                    .push((quotas.to_vec(), deadline.duration_since(started)));
+                assert!(!show_qwen);
+                let legacy_now = clock.get();
+                run_legacy_quota_samples(
+                    snapshot,
+                    quotas,
+                    || show_qwen,
+                    deadline,
+                    move || legacy_now,
+                    |quota, _| {
+                        assert_eq!(quota, LegacyQuota::Glm);
+                        Some(r#"{"code":200,"msg":"Operation successful","data":{"limits":[{"type":"TIME_LIMIT","unit":5,"number":1,"usage":4000,"currentValue":1600,"remaining":2400,"percentage":40,"nextResetTime":1790868874997,"usageDetails":[]},{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":12,"nextResetTime":1789822910132}],"level":"max"},"success":true}"#.to_string())
+                    },
+                );
+            },
+        );
+
+        assert!(clock.get().duration_since(started) >= Duration::from_secs(5));
+        assert!(clock.get().duration_since(started) < Duration::from_secs(6));
+        assert_eq!(
+            legacy_calls.into_inner(),
+            vec![(vec![LegacyQuota::Glm], Duration::from_secs(30))]
+        );
+        assert_eq!(
+            updated
+                .get_card(ProviderId::Agy, Some("acc2"))
+                .unwrap()
+                .week_percent,
+            Some(97)
+        );
+        let glm = updated.get(ProviderId::Glm).unwrap();
+        assert_eq!(glm.five_hour_percent, Some(88));
+        assert_eq!(glm.week_percent, Some(60));
     }
 }

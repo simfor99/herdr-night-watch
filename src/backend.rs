@@ -86,6 +86,10 @@ struct StatusPayload {
     state: Option<RunState>,
     shutdown_warning: Option<ShutdownWarning>,
     #[serde(default)]
+    wsl_disk: serde_json::Value,
+    #[serde(default)]
+    wsl_health: serde_json::Value,
+    #[serde(default)]
     live_agents: LiveAgentsPayload,
     #[serde(default)]
     preferred_completion_action: String,
@@ -221,6 +225,47 @@ fn spawn_watcher() -> Result<()> {
     Ok(())
 }
 
+pub fn quota_show_qwen() -> bool {
+    QUOTA_SHOW_QWEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_quota_show_qwen(show: bool) {
+    if QUOTA_SHOW_QWEN.swap(show, std::sync::atomic::Ordering::AcqRel) == show {
+        return;
+    }
+    let sender = QUOTA_VISIBILITY_WAKE.get_or_init(|| {
+        // A single queued wake is enough: the worker reads the latest value.
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        thread::spawn(move || {
+            while receiver.recv().is_ok() {
+                if let Some(transport) = STATUS_TRANSPORT.get() {
+                    let _ = transport
+                        .lock()
+                        .unwrap()
+                        .sync_quota_visibility(&QUOTA_SHOW_QWEN);
+                }
+            }
+        });
+        sender
+    });
+    let _ = sender.try_send(());
+}
+
+pub fn poll_quotas() -> Result<crate::status_channel::QuotaReply> {
+    use crate::status_channel::QuotaReply;
+
+    if STATUS_CLOSING.load(std::sync::atomic::Ordering::Acquire) {
+        bail!("Statuskanal wird beendet");
+    }
+    let Some(transport) = STATUS_TRANSPORT.get() else {
+        return Ok(QuotaReply::Waiting);
+    };
+    let Ok(mut channel) = transport.try_lock() else {
+        return Ok(QuotaReply::Waiting);
+    };
+    channel.poll_quotas(quota_show_qwen())
+}
+
 pub fn status() -> Result<WatchStatus> {
     if STATUS_CLOSING.load(std::sync::atomic::Ordering::Acquire) {
         bail!("Statuskanal wird beendet");
@@ -231,9 +276,21 @@ pub fn status() -> Result<WatchStatus> {
     command.arg("/usr/bin/env")
         .arg(format!("HERDR_STATUS_WINDOWS_BOOT_TICKS={}", windows_boot_ticks()?))
         .arg("/usr/bin/python3").arg(&config.watcher_path).arg("--status-channel");
-    let output = status_transport().lock().unwrap().request(key, command)?;
-    let payload: StatusPayload = serde_json::from_value(output)
-        .map_err(|error| anyhow!("Herdr-Status konnte nicht gelesen werden: {error}"))?;
+    let payload: StatusPayload = {
+        let mut transport = status_transport().lock().unwrap();
+        let started_at = Instant::now();
+        let output = transport.request(key, command)?;
+        let received_at = Instant::now();
+        let payload: StatusPayload = serde_json::from_value(output)
+            .map_err(|error| anyhow!("Herdr-Status konnte nicht gelesen werden: {error}"))?;
+        // Publish in the same order as the serialized status requests.
+        *WSL_STATUS.lock().unwrap() = Some(WslStatusSample::from_payload(
+            &payload,
+            received_at,
+            received_at.duration_since(started_at),
+        ));
+        payload
+    };
     let agents = AgentSummary {
         available: payload.live_agents.available,
         total: payload.live_agents.total,
@@ -305,6 +362,184 @@ pub fn status() -> Result<WatchStatus> {
         completion_action,
         warning_seconds: state.warning_seconds,
     })
+}
+
+static WSL_STATUS: std::sync::Mutex<Option<WslStatusSample>> = std::sync::Mutex::new(None);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WslHealth {
+    pub ram_percent: Option<u8>,
+    pub order7_blocks: Option<u64>,
+    pub guard_active: Option<bool>,
+    pub latency_ms: Option<u64>,
+}
+
+struct WslStatusSample {
+    disk: Option<(u64, u64, u8)>,
+    health: WslHealth,
+    received_at: Instant,
+}
+
+impl WslStatusSample {
+    fn from_payload(payload: &StatusPayload, received_at: Instant, latency: Duration) -> Self {
+        let health = &payload.wsl_health;
+        Self {
+            disk: disk_from_wire(&payload.wsl_disk),
+            health: WslHealth {
+                ram_percent: health["ram_percent"]
+                    .as_u64()
+                    .filter(|&percent| percent <= 100)
+                    .map(|percent| percent as u8),
+                order7_blocks: health["order7_blocks"].as_u64(),
+                guard_active: health["guard_active"].as_bool(),
+                latency_ms: u64::try_from(latency.as_millis()).ok(),
+            },
+            received_at,
+        }
+    }
+
+    fn fresh(&self, now: Instant) -> Option<&Self> {
+        (now.duration_since(self.received_at) < Duration::from_secs(90)).then_some(self)
+    }
+}
+
+fn disk_from_wire(value: &serde_json::Value) -> Option<(u64, u64, u8)> {
+    let total = value.get("total_bytes")?.as_u64()?;
+    let available = value.get("available_bytes")?.as_u64()?;
+    let percent = value.get("used_percent")?.as_u64()?;
+    if total == 0 || available > total || percent > 100 {
+        return None;
+    }
+    Some((total, available, percent as u8))
+}
+
+/// Returns total bytes, available bytes, and percent used from the latest status.
+pub fn wsl_disk() -> Option<(u64, u64, u8)> {
+    WSL_STATUS
+        .lock()
+        .ok()?
+        .as_ref()?
+        .fresh(Instant::now())?
+        .disk
+}
+
+/// Returns the latest fresh WSL measurements without querying the status channel.
+pub fn wsl_health() -> WslHealth {
+    WSL_STATUS
+        .lock()
+        .ok()
+        .and_then(|sample| {
+            sample
+                .as_ref()?
+                .fresh(Instant::now())
+                .map(|fresh| fresh.health)
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod wsl_status_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn disk_sample_expires_at_ninety_seconds() {
+        let now = Instant::now();
+        let sample = sample_from_wire(
+            json!({"wsl_disk": {"total_bytes": 102400, "available_bytes": 60416, "used_percent": 34}}),
+            now,
+        );
+        assert_eq!(
+            sample
+                .fresh(now + Duration::from_millis(89_999))
+                .unwrap()
+                .disk,
+            Some((102400, 60416, 34))
+        );
+        assert!(sample.fresh(now + Duration::from_secs(90)).is_none());
+    }
+
+    #[test]
+    fn missing_or_invalid_disk_fields_leave_status_readable() {
+        for wire in [
+            json!({}),
+            json!({"wsl_disk": "unexpected"}),
+            json!({"wsl_disk": {"total_bytes": 100, "available_bytes": 0}}),
+            json!({"wsl_disk": {"total_bytes": 0, "available_bytes": 0, "used_percent": 0}}),
+            json!({"wsl_disk": {"total_bytes": 100, "available_bytes": 101, "used_percent": 1}}),
+            json!({"wsl_disk": {"total_bytes": 100, "available_bytes": -1, "used_percent": 1}}),
+            json!({"wsl_disk": {"total_bytes": 100, "available_bytes": 0, "used_percent": 101}}),
+            json!({"wsl_disk": {"total_bytes": 100, "available_bytes": 0, "used_percent": 99.5}}),
+        ] {
+            assert!(sample_from_wire(wire, Instant::now()).disk.is_none());
+        }
+    }
+
+    #[test]
+    fn health_preserves_zero_false_and_the_measured_latency_until_expiry() {
+        let now = Instant::now();
+        let sample = sample_from_wire(
+            json!({"wsl_health": {
+                "ram_percent": 0, "order7_blocks": 0, "guard_active": false, "latency_ms": 999
+            }}),
+            now,
+        );
+        let health = WslHealth {
+            ram_percent: Some(0),
+            order7_blocks: Some(0),
+            guard_active: Some(false),
+            latency_ms: Some(23),
+        };
+        assert_eq!(sample.fresh(now).unwrap().health, health);
+        assert_eq!(
+            sample.fresh(now + Duration::from_secs(89)).unwrap().health,
+            health
+        );
+        assert!(sample.fresh(now + Duration::from_secs(90)).is_none());
+    }
+
+    #[test]
+    fn health_fields_are_optional_and_validated_independently() {
+        let now = Instant::now();
+        for wire in [
+            json!({}),
+            json!({"wsl_health": null}),
+            json!({"wsl_health": "unexpected"}),
+            json!({"wsl_health": []}),
+        ] {
+            assert_eq!(
+                sample_from_wire(wire, now).health,
+                WslHealth {
+                    latency_ms: Some(23),
+                    ..WslHealth::default()
+                }
+            );
+        }
+        let sample = sample_from_wire(
+            json!({"wsl_health": {"ram_percent": 100, "order7_blocks": -1, "guard_active": true}}),
+            now,
+        );
+        assert_eq!(sample.health.ram_percent, Some(100));
+        assert_eq!(sample.health.order7_blocks, None);
+        assert_eq!(sample.health.guard_active, Some(true));
+
+        for ram_percent in [json!(-1), json!(101), json!(99.5), json!("100")] {
+            let sample = sample_from_wire(
+                json!({"wsl_health": {
+                    "ram_percent": ram_percent, "order7_blocks": u64::MAX, "guard_active": "true"
+                }}),
+                now,
+            );
+            assert_eq!(sample.health.ram_percent, None);
+            assert_eq!(sample.health.order7_blocks, Some(u64::MAX));
+            assert_eq!(sample.health.guard_active, None);
+        }
+    }
+
+    fn sample_from_wire(wire: serde_json::Value, received_at: Instant) -> WslStatusSample {
+        let payload = serde_json::from_value(wire).unwrap();
+        WslStatusSample::from_payload(&payload, received_at, Duration::from_millis(23))
+    }
 }
 
 pub fn start(observe_only: bool) -> Result<()> {
@@ -507,6 +742,9 @@ pub fn open_log() -> Result<()> {
     Ok(())
 }
 
+static QUOTA_SHOW_QWEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static QUOTA_VISIBILITY_WAKE: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> =
+    std::sync::OnceLock::new();
 static STATUS_INPUT: std::sync::OnceLock<crate::status_channel::Input> = std::sync::OnceLock::new();
 static STATUS_TRANSPORT: std::sync::OnceLock<std::sync::Mutex<crate::status_channel::Channel>> = std::sync::OnceLock::new();
 static STATUS_CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

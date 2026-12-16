@@ -4,8 +4,8 @@
 Vertrag für src/quota.rs (Rust-Seite identisch zu bauer-2): genau ein JSON-Dokument
 auf stdout, bei jedem Fehler `null` mit Exit 0 (fail-closed, kein Flackern).
 
-Das Skript wird per include_str! eingebettet und als `python3 -c` ausgeführt; darum
-gibt es kein `__file__` als Pflicht und einen festen Fallback auf das Repo-Tools-Verzeichnis.
+Beim eingebetteten Aufruf per `python3 -c` kann der konfigurierte Watcher-Pfad
+als Argument folgen, um das Tools-Verzeichnis im selben Checkout zu finden.
 """
 
 import calendar
@@ -14,33 +14,33 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 sys.dont_write_bytecode = True
 
 
-def _repo_tools_dir():
-    """Directory that holds llm_account.py. The embedded copy (python3 -c) has no __file__."""
+def _llm_account_dirs():
     if "__file__" in globals():
-        return os.path.dirname(os.path.abspath(__file__))
+        yield Path(__file__).absolute().parent
+        return
     override = os.environ.get("HERDR_NIGHT_WATCH_TOOLS")
     if override:
-        return override
-    return os.path.join(os.path.expanduser("~"), "projects", "herdr-night-watch", "tools")
+        yield Path(override)
+        return
+    if len(sys.argv) > 1 and sys.argv[1]:
+        watcher_dir = Path(sys.argv[1]).resolve().parent
+        yield watcher_dir.parent / "tools"
+        yield watcher_dir
+    yield Path.home() / "projects" / "herdr-night-watch" / "tools"
 
 
-REPO_TOOLS = _repo_tools_dir()
 FALLBACK_TIMEOUT_S = 12
 
 
 def _import_llm_account():
-    candidates = []
-    if "__file__" in globals():
-        candidates.append(os.path.dirname(os.path.abspath(__file__)))
-    candidates.append(REPO_TOOLS)
-    for directory in candidates:
-        if os.path.isfile(os.path.join(directory, "llm_account.py")):
-            if directory not in sys.path:
-                sys.path.insert(0, directory)
+    for directory in _llm_account_dirs():
+        if (directory / "llm_account.py").is_file():
+            sys.path.insert(0, str(directory))
             import llm_account  # noqa: PLC0415  (bewusst lazy: fehlt die Datei, greift der Fallback)
 
             return llm_account
