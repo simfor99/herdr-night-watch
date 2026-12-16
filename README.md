@@ -79,6 +79,53 @@ When the AI limits dock is expanded, its titlebar shows a compact `WSL <percent>
 
 The small upper-right control hood opens the last 30 completion actions and cycles the window between normal, always-on-top, and always-in-background modes. Its glass surfaces use a subtle top reflection to keep the dashboard calm but tactile. The tray menu lets you choose window opacity from 100% down to 10%.
 
+### Optional CPU temperature
+
+The live window can show CPU utilization and temperature together, for example
+`CPU 59% · 91°`. It prefers Ryzen Tctl/Tdie or Intel CPU Package. Temperature
+readings are for display only. They never influence a power action.
+
+The EXE in `dist/` predates the local sensor. To include the CPU-only
+LibreHardwareMonitorLib helper, [build the Windows x64 app](docs/04-entwicklung-und-test.md)
+with the .NET 10 SDK and the default Cargo features. From WSL, run
+`cargo build --locked --release --target x86_64-pc-windows-gnu` and copy
+`target/x86_64-pc-windows-gnu/release/herdr-night-watch.exe` to Windows.
+
+On Windows, install the [.NET 10 x64 runtime](https://dotnet.microsoft.com/download/dotnet/10.0).
+Open a regular 64-bit Windows PowerShell. For a new
+installation, append `-InstallCpuSensor -TrayPath 'C:\Apps\Herdr-Nachtwaechter.exe'`
+to your usual `windows\Install-HerdrNightWatch.ps1` command, substituting your
+actual EXE path. For an existing installation use these separate steps instead.
+
+```powershell
+.\windows\Install-PawnIO.ps1
+.\windows\Install-CpuSensor.ps1 -TrayPath 'C:\Apps\Herdr-Nachtwaechter.exe'
+```
+
+The driver step also works alone via `-InstallCpuDriver`. It skips a running
+PawnIO 2.2.0 or later. For a fresh install it checks SHA-256 and Authenticode on
+the [official installer](https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0)
+before requesting Windows elevation. For offline setup pass `-InstallerPath`
+to the driver script. No automatic reboot or driver upgrade occurs.
+
+Sensor setup asks for Windows elevation for the same account. Only the sensor
+task runs elevated. It starts a native launcher in `%ProgramFiles%\HerdrNightWatchCpu`.
+The launcher starts the adjacent sensor with a clean environment and waits for
+it to exit. The sensor uses the system-wide .NET installation.
+
+The normal live window starts the task on demand. No logon trigger, extra Windows
+service or monitoring GUI is needed. About every ten seconds the helper writes a
+timestamp and temperature to eight bytes of session-local shared memory. It stops
+when the window closes or Windows locks. Data expires after 30 seconds. A running
+local LibreHardwareMonitor web server remains an optional fallback.
+
+If you installed an earlier sensor, close the live window, wait 12 seconds and
+repeat the sensor setup with the new EXE and script. This updates the task
+and both binaries. Replacing the tray EXE alone leaves the old task in place.
+To remove the task, launcher and sensor, close the
+window, wait 12 seconds and run `.\windows\Install-CpuSensor.ps1 -Uninstall`.
+This leaves the shared PawnIO driver and night watcher untouched.
+
 ### Spotify, Tidal and other media players
 
 When Windows exposes an active media session, the footer shows the current artist and title in compact color-coded pills. Spotify is a supported example, as are Tidal and other players that publish playback through Windows' Global System Media Transport Controls. Night Watch does not log in to Spotify, call the Spotify API, read playlists, or access account data. Windows provides the currently active media metadata, and Night Watch reads only that local session snapshot.

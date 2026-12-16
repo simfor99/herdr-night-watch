@@ -90,6 +90,38 @@ cargo build --release
 
 Danach den genauen Release-Pfad prüfen und die EXE kontrolliert in den Installationsordner kopieren. Nie blind einen ganzen Ordner überschreiben und nie die aktive Anwendung ohne vorherigen Prozess- und Nachtlauf-Status ersetzen.
 
+### CPU-Temperaturhelfer
+
+Für Windows x64 braucht der Standardbuild zusätzlich das .NET 10 SDK. `dotnet` muss im Suchpfad liegen oder über `DOTNET_HOST_PATH` auf die ausführbare Datei zeigen. Für das getrennte SDK unter WSL ist zum Beispiel `export DOTNET_HOST_PATH="$HOME/.local/share/herdr-night-watch/dotnet10/dotnet"` möglich. Cargo baut den Helfer aus `windows/CpuSensor` mit den festgeschriebenen NuGet-Paketen und bettet ihn zusammen mit dem nativen Rust-Starter in die Tray-EXE ein. Mit `--no-default-features` bleibt ein Build ohne .NET mit der bisherigen Webserver-Abfrage möglich.
+
+Für die lokale Temperaturmessung braucht Windows die .NET 10 x64 Runtime und den signierten PawnIO-Treiber. `-InstallCpuSensor` ruft beim regulären Setup nacheinander `Install-PawnIO.ps1` und `Install-CpuSensor.ps1` auf. `-InstallCpuDriver` richtet nur den Treiber ein. Bei einer bestehenden Installation die beiden Skripte einzeln aus einer normalen 64-Bit-Windows-PowerShell starten. `-TrayPath` gibt den absoluten Pfad der aktuellen EXE an. Beide Skripte unterstützen `-WhatIf`.
+
+Für eine neue Treiberversion URL und SHA-256 mit dem [offiziellen Release](https://github.com/namazso/PawnIO.Setup/releases) und dem [WinGet-Manifest](https://github.com/microsoft/winget-pkgs/tree/master/manifests/n/namazso/PawnIO) abgleichen. Nur der geprüfte Treiberinstaller erhält bei Bedarf erhöhte Rechte. Bei Exitcode 3010 bleibt der Neustart dem Benutzer überlassen.
+
+Das Tray-Programm exportiert über `--export-cpu-sensor` beide Dateien. Das Setup sperrt die Dateien während der Rechteabfrage und prüft beide SHA-256-Werte. Die Aufgabe `Herdr Night Watch CPU` gehört zum selben Konto und startet ausschließlich `%ProgramFiles%\HerdrNightWatchCpu\Herdr.CpuLauncher.exe --serve`. Das Live-Fenster fordert den Start mit normalen Rechten an. Die Aufgabe hat keinen Anmeldetrigger.
+
+Der native Starter startet nur die benachbarte `Herdr.CpuSensor.exe --serve`. Er verwirft die geerbte Umgebung vor dem Start des .NET-Prozesses. Der Helfer nutzt die systemweite .NET-Installation. Der Starter wartet auf sein Ende und gibt den Exitcode an Windows zurück.
+
+Für ein Update das Live-Fenster schließen, 12 Sekunden warten und das neue `Install-CpuSensor.ps1` mit der neu gebauten Tray-EXE wiederholen. Ein Austausch der Tray-EXE allein aktualisiert die geplante Aufgabe nicht. `Install-CpuSensor.ps1 -Uninstall` entfernt die zugehörige Aufgabe und ihre Dateien. Der Treiber bleibt installiert.
+
+Das Live-Fenster hält den lokalen Speicherbereich `Local\Herdr.NightWatch.Cpu.v1` offen. Der Helfer schreibt pro Messung ein 64-Bit-Wort mit Windows-Uptime in Millisekunden und der gerundeten Gradzahl im unteren Byte. Null kennzeichnet einen fehlenden Messwert. Nach spätestens 30 Sekunden verfallen alte Werte. Der Helfer beendet sich nach drei Fehlmessungen oder wenn kein Fenster den Speicher mehr hält. Bleiben Messungen bei installiertem Helfer aus, wachsen die Abstände zwischen Startversuchen von einer Minute auf maximal 15 Minuten. Der erste gültige Wert setzt die Wartezeit zurück. Bei gesperrtem Windows pausiert die Hardwareabfrage. Die optionale lokale LibreHardwareMonitor-Abfrage bleibt als Rückfall verfügbar.
+
+### Prüfung der CPU-Anzeige
+
+1. `windows\Test-PawnIOSetup.ps1` und `windows\Test-CpuSensorSetup.ps1` prüfen die Installation ohne Änderungen an Windows.
+2. Live-Fenster öffnen und auf einem Ryzen die Anzeige mit HWiNFO „CPU (Tctl/Tdie)“ vergleichen. Die Abtastzeit kann abweichen. CPU- und GPU-Temperatur haben eigene Farben. Ab 80 °C erscheint die Zahl gelb und ab 90 °C rot. Diese Grenzen dienen allein der Darstellung.
+3. Den Verbrauch vor und nach einer Änderung am selben Rechner bei gleich eingestelltem Live-Fenster und vergleichbarer Auslastung messen. `windows\Measure-HerdrResources.ps1 -Baseline` erwartet Tray und Live-Fenster ohne Helfer. Die Messung erfasst auch den wartenden Starter. Mit aktivem Helfer prüft `windows\Measure-HerdrResources.ps1 -CheckBudget` mindestens 90 Sekunden lang auch den Eingang neuer Werte. Die Referenz für Simons Rechner beträgt 0,077 % Gesamt-CPU und 26,1 MiB mittlerer privater Arbeitsspeicher. Eine Überschreitung führt zu Exitcode 1. Die Werte hängen vom Rechner und der Hintergrundlast ab. Kurzlebige Unterprozesse wie `nvidia-smi` zählen in beiden Läufen nicht mit.
+4. Fenster schließen und prüfen, dass der Sensor nach dem nächsten Messtakt endet. Das Skript `windows/Test-CpuSensor.ps1` startet die installierte Aufgabe mit normalen Benutzerrechten, prüft zwei frische Zeitstempel und wartet auf das reguläre Ende des Helfers. Die Abschaltentscheidung ist von diesen Anzeigen unabhängig.
+
+Bei ausbleibender Temperatur nach dem Wiederöffnen beide Eigenschaften der Aufgabe prüfen. Während ein Helfer noch läuft, kann Windows schon den nächsten Start sperren. Der Status `Running` allein genügt deshalb nicht. Dieser Aufruf liest nur die CPU-Aufgabe.
+
+```powershell
+Get-ScheduledTask -TaskName 'Herdr Night Watch CPU' |
+    Select-Object State, @{Name='Enabled';Expression={$_.Settings.Enabled}}
+```
+
+Der Nachtwächter ändert den Aktivierungszustand beim Start nicht. Eine externe Deaktivierung bleibt wirksam. Zeitstempel allein belegen weder die Ursache noch den vorherigen Status.
+
 ### Windows-Energieschutz-Smoke-Test
 
 Der Tray aktiviert für seine gesamte Lebensdauer einen Windows-Energieschutz gegen automatischen Leerlauf-Schlaf. Der manuelle Smoke-Test prüft den echten Windows-Pfad: Er setzt den Schutz für den aktuellen PowerShell-Prozess, sucht ihn mit `powercfg.exe /requests` in der `SYSTEM`-Sektion und gibt ihn anschließend wieder frei. Der Test fordert weder Energiesparmodus noch Herunterfahren an.
