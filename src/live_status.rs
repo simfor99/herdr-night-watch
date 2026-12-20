@@ -9096,7 +9096,10 @@ fn draw_provider_card(
         }
     }
 
-    let (led_color, halo_color) = if is_replaced {
+    let quota_status = quota
+        .claude_quota_status
+        .map(|status| status.label(language));
+    let (led_color, halo_color) = if is_replaced || quota_status.is_some() {
         (
             egui::Color32::from_rgb(100, 116, 139),
             egui::Color32::from_rgba_unmultiplied(100, 116, 139, 50),
@@ -9133,7 +9136,9 @@ fn draw_provider_card(
     if minimized {
         // Header-only row: name plus the reserve capacity / reset hint.
         let font = egui::FontId::monospace(9.0);
-        let meta_text = if is_standby && !is_replaced {
+        let meta_text = if let Some(status) = quota_status {
+            Some(status.to_string())
+        } else if is_standby && !is_replaced {
             match (quota.week_percent, crate::quota_layout::minimized_reset(quota)) {
                 (Some(pct), Some((raw, is_five_hour))) => Some(format!(
                     "{pct}% · Reset {}",
@@ -9313,7 +9318,7 @@ fn draw_provider_card(
             );
         }
     } else {
-        let empty_label = quota_unavailable_label(language);
+        let empty_label = quota_status.unwrap_or_else(|| quota_unavailable_label(language));
         let none_galley = painter.layout_no_wrap(
             empty_label.into(),
             egui::FontId::monospace(11.0),

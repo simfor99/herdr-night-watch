@@ -10,7 +10,8 @@ TOOLS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS)
 
 import test_llm_account as helpers  # noqa: E402
-from test_llm_account import env  # noqa: E402,F401  (Fixture wird in diesem Modul gebraucht)
+
+env = helpers.env
 
 FETCH_PATH = Path(TOOLS) / "fetch_agy_quota.py"
 

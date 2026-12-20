@@ -14,7 +14,9 @@ TOOLS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS)
 
 import llm_account as la  # noqa: E402
-from test_llm_account import env  # noqa: E402,F401  (Fixture)
+from test_llm_account import env as account_env  # noqa: E402
+
+env = account_env
 
 CONV_OLD = "11111111-2222-4333-8444-555555555555"
 CONV_OTHER = "66666666-7777-4888-8999-aaaaaaaaaaaa"
@@ -619,7 +621,7 @@ def test_default_sends_the_resume_prompt_through_herdr_chat_and_documents_it(wor
     assert args[args.index("--betreff") + 1] == la.WAKEUP_BETREFF
     assert args[-2] == "w1:p1"
     assert args[-1] == la.WAKEUP_TEXT
-    bounced = [json.loads(l) for l in (world.env.state / "events.jsonl").read_text().splitlines()]
+    bounced = [json.loads(line) for line in (world.env.state / "events.jsonl").read_text().splitlines()]
     event = [e for e in bounced if e["event"] == "pane_bounced"][0]
     assert event["wakeup_sent"] is True and event["wakeup_status"] == "working_seen"
 

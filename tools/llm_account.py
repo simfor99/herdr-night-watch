@@ -4096,7 +4096,7 @@ def _evaluate_auto_switch_decision(
     if not math.isfinite(primary_floor) or primary_floor < 0.0:
         primary_floor = 0.0
     primary_switch_threshold = max(float(DRAIN_ZERO_THRESHOLD_PCT), primary_floor)
-    extra_lanes = tuple(l for l in sibling_lanes if l and l != lane)
+    extra_lanes = tuple(sibling for sibling in sibling_lanes if sibling and sibling != lane)
 
     def _lane_data(acc: dict[str, Any], lane_name: str) -> dict[str, Any]:
         lanes = acc.get("lanes")
@@ -5555,7 +5555,7 @@ def cmd_auto_switch(
             herdr=herdr,
         )
 
-    sibling_lanes = tuple(l for l in adapter.lanes if l != adapter.primary_lane)
+    sibling_lanes = tuple(lane for lane in adapter.lanes if lane != adapter.primary_lane)
     dispatcher_floors = _load_dispatcher_lane_floors(adapter.name, adapter.lanes)
 
     needs_live_probe = force_probe or reactive_exhausted or bool(fresh_quota_panes) or not cache_ok

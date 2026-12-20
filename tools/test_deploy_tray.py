@@ -549,9 +549,10 @@ def test_recovery_restores_backup_when_dst_is_missing(tmp_path: Path) -> None:
     prev = tmp_path / "Herdr-Nachtwaechter.prev.exe"
     prev.write_bytes(b"OLDBUILD" * 2)
     ps_fn, _calls = make_ps(events, liveness_pids=("777", "777"))
-    guard_factory = lambda: deploy_tray.hold_windows_power_guard(
-        popen=lambda *args, **kwargs: FakeGuardProcess(events), clock=FakeClock()
-    )
+    def guard_factory():
+        return deploy_tray.hold_windows_power_guard(
+            popen=lambda *args, **kwargs: FakeGuardProcess(events), clock=FakeClock()
+        )
 
     deploy_tray.recover_tray_after_failure(
         ps_fn=ps_fn, copy2=make_copy2(events), sleep=lambda s: events.append(f"sleep:{s}"),
@@ -575,9 +576,10 @@ def test_recovery_falls_back_to_prev_when_new_build_dies(tmp_path: Path) -> None
     prev = tmp_path / "Herdr-Nachtwaechter.prev.exe"
     prev.write_bytes(b"OLDBUILD" * 2)
     ps_fn, _calls = make_ps(events, liveness_pids=())  # nichts bleibt am Leben
-    guard_factory = lambda: deploy_tray.hold_windows_power_guard(
-        popen=lambda *args, **kwargs: FakeGuardProcess(events), clock=FakeClock()
-    )
+    def guard_factory():
+        return deploy_tray.hold_windows_power_guard(
+            popen=lambda *args, **kwargs: FakeGuardProcess(events), clock=FakeClock()
+        )
 
     with pytest.raises(SystemExit, match="recovery failed"):
         deploy_tray.recover_tray_after_failure(

@@ -28,7 +28,10 @@ from test_auto_switch import (  # noqa: E402
     _setup_two_slots,
     _write_quotas,
 )
-from test_llm_account import env, set_usage, tsv, write_account  # noqa: E402,F401
+from test_llm_account import env as account_env  # noqa: E402
+from test_llm_account import set_usage, tsv, write_account  # noqa: E402
+
+env = account_env
 
 
 def _write_catalog(tmp_path: Path, *, gemini_floor: int = 0, claude_gpt_floor: int = 15) -> Path:
