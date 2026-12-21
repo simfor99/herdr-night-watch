@@ -39,6 +39,30 @@ pub enum ProviderId {
     Qwen,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeQuotaStatus {
+    AuthExpired,
+    AuthRefreshRequired,
+    AuthRejected,
+    Stale,
+    Expired,
+    Unavailable,
+}
+
+impl ClaudeQuotaStatus {
+    #[cfg(any(windows, test))]
+    pub fn label(self, language: Language) -> &'static str {
+        match self {
+            Self::AuthExpired => language.text("Anmeldung abgelaufen", "Sign-in expired"),
+            Self::AuthRefreshRequired => language.text("Anmeldung erneuern", "Refresh sign-in"),
+            Self::AuthRejected => language.text("Anmeldung prüfen", "Check sign-in"),
+            Self::Stale => language.text("Messung veraltet", "Measurement stale"),
+            Self::Expired => language.text("Messfenster abgelaufen", "Quota window ended"),
+            Self::Unavailable => language.text("Keine aktuellen Daten", "No current data"),
+        }
+    }
+}
+
 /// Number of providers the settings tab can ever list. Keep in sync with
 /// `ProviderId`; the satellite height derives from this so a newly added
 /// provider never clips off-screen.
@@ -381,6 +405,7 @@ pub struct ProviderQuota {
     pub is_active_account: bool,
     /// Authentication problem reported by the fetcher (for example re-login required).
     pub auth_error: Option<String>,
+    pub claude_quota_status: Option<ClaudeQuotaStatus>,
     /// Earliest weekly refill of a healthy partner account, set on the active account of a pool.
     pub pool_next_refill_epoch: Option<i64>,
     /// Gemeinsame Staffelstab-Reichweite des Pools, gesetzt auf jeder gesunden gepoolten AGY-Karte (Track 56).
@@ -427,6 +452,8 @@ impl ProviderQuota {
             account_email: None,
             is_active_account: true,
             auth_error: None,
+            claude_quota_status: (id == ProviderId::Claude)
+                .then_some(ClaudeQuotaStatus::Unavailable),
             pool_next_refill_epoch: None,
             pool_reach: None,
         }
@@ -3298,6 +3325,19 @@ fn update_snapshot_with_claude_json_at(
     claude.week_reset = None;
     claude.week_reset_epoch = None;
 
+    claude.claude_quota_status =
+        value
+            .as_ref()
+            .and_then(|value| value.get("status"))
+            .map(|status| match status.as_str() {
+                Some("auth_expired") => ClaudeQuotaStatus::AuthExpired,
+                Some("auth_refresh_required") => ClaudeQuotaStatus::AuthRefreshRequired,
+                Some("auth_rejected") => ClaudeQuotaStatus::AuthRejected,
+                Some("stale") => ClaudeQuotaStatus::Stale,
+                Some("expired") => ClaudeQuotaStatus::Expired,
+                _ => ClaudeQuotaStatus::Unavailable,
+            });
+
     for (key, percent, reset, reset_epoch) in [
         (
             "five_hour",
@@ -3312,6 +3352,9 @@ fn update_snapshot_with_claude_json_at(
             &mut claude.week_reset_epoch,
         ),
     ] {
+        if claude.claude_quota_status.is_some() {
+            break;
+        }
         let Some(window) = value.as_ref().and_then(|value| value.get(key)) else {
             continue;
         };
@@ -3324,8 +3367,15 @@ fn update_snapshot_with_claude_json_at(
             .and_then(serde_json::Value::as_f64)
             .filter(|used| (0.0..=100.0).contains(used))
             .map(|used| (100.0 - used.round()).clamp(0.0, 100.0) as u8);
-        *reset_epoch = raw_epoch;
-        *reset = raw_epoch.map(|epoch| codex_reset_epoch_to_local(epoch, key));
+        if percent.is_some() {
+            *reset_epoch = raw_epoch;
+            *reset = raw_epoch.map(|epoch| codex_reset_epoch_to_local(epoch, key));
+        }
+    }
+    if claude.five_hour_percent.is_none() && claude.week_percent.is_none() {
+        claude
+            .claude_quota_status
+            .get_or_insert(ClaudeQuotaStatus::Unavailable);
     }
     claude.is_throttled = claude.week_percent == Some(0) || claude.five_hour_percent == Some(0);
     snapshot.has_throttle = snapshot.alarm_throttle();
@@ -3353,6 +3403,11 @@ fn expire_retained_claude_at(snapshot: &mut QuotaSnapshot, now_epoch: i64) {
             claude.week_percent = None;
             claude.week_reset = None;
             claude.week_reset_epoch = None;
+        }
+        if claude.five_hour_percent.is_none() && claude.week_percent.is_none() {
+            claude
+                .claude_quota_status
+                .get_or_insert(ClaudeQuotaStatus::Expired);
         }
         claude.is_throttled = claude.week_percent == Some(0) || claude.five_hour_percent == Some(0);
     }
@@ -4137,6 +4192,41 @@ mod tests {
         assert_eq!(claude.five_hour_reset, None);
         assert_eq!(claude.week_reset, None);
         assert!(!claude.is_throttled);
+    }
+
+    #[test]
+    fn claude_auth_failure_clears_usable_quota_until_a_new_measurement() {
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let measurement = r#"{"week":{"used_percentage":5}}"#;
+        apply_claude_fetch_output(&mut snapshot, Some(measurement));
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().week_percent,
+            Some(95)
+        );
+
+        apply_claude_fetch_output(
+            &mut snapshot,
+            Some(
+                r#"{"status":"auth_expired","cache_status":"stale","week":{"used_percentage":0}}"#,
+            ),
+        );
+        apply_claude_fetch_output(&mut snapshot, None);
+        let claude = snapshot.get(ProviderId::Claude).unwrap();
+        assert_eq!(claude.week_percent, None);
+        assert_eq!(claude.five_hour_percent, None);
+        assert_eq!(
+            claude.claude_quota_status,
+            Some(ClaudeQuotaStatus::AuthExpired)
+        );
+        assert_eq!(
+            ClaudeQuotaStatus::AuthExpired.label(Language::German),
+            "Anmeldung abgelaufen"
+        );
+
+        apply_claude_fetch_output(&mut snapshot, Some(measurement));
+        let claude = snapshot.get(ProviderId::Claude).unwrap();
+        assert_eq!(claude.claude_quota_status, None);
+        assert_eq!(claude.week_percent, Some(95));
     }
 
     #[test]
@@ -7274,6 +7364,35 @@ mod track56_pool_pacing_tests {
 
     const CODEX_CHANNEL_JSON: &str = r#"{"week":{"remaining_percent":28,"consumed_percent":72,"reset_epoch":4102444800,"source":"app_server"}}"#;
     const CLAUDE_CHANNEL_JSON: &str = r#"{"week":{"used_percentage":6.0,"resets_at":4102444800}}"#;
+
+    #[test]
+    fn stale_claude_channel_generation_clears_the_previous_measurement() {
+        let mut snapshot = QuotaSnapshot::measured_baseline();
+        let mut payload = serde_json::json!({
+            "pending": false,
+            "quota_generation": 1,
+            "providers": { "claude": CLAUDE_CHANNEL_JSON }
+        });
+        assert_eq!(
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, false),
+            ChannelQuotaSample::Measured(vec![])
+        );
+        assert_eq!(
+            snapshot.get(ProviderId::Claude).unwrap().week_percent,
+            Some(94)
+        );
+
+        payload["quota_generation"] = 2.into();
+        payload["providers"]["claude"] = r#"{"status":"stale"}"#.into();
+        assert_eq!(
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, false),
+            ChannelQuotaSample::Measured(vec![])
+        );
+        let claude = snapshot.get(ProviderId::Claude).unwrap();
+        assert_eq!(claude.claude_quota_status, Some(ClaudeQuotaStatus::Stale));
+        assert_eq!(claude.week_percent, None);
+        assert_eq!(claude.week_reset_epoch, None);
+    }
 
     /// Mirrors one refresh: the channel generation is applied, then the
     /// embedded queries it leaves open answer through `answer`.

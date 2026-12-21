@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import http.client
 import json
 import math
 import os
@@ -29,6 +30,19 @@ OAUTH_WINDOWS = {"five_hour": "five_hour", "seven_day": "week"}
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 
 
+class OAuthAuthenticationError(Exception):
+    """An authentication failure with a fixed, safe status code."""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # A redirect must never forward the Authorization header.
+        return None
+
+
+USAGE_OPENER = urllib.request.build_opener(NoRedirect())
+
+
 def state_dir() -> Path:
     state_home = os.environ.get("XDG_STATE_HOME")
     base = Path(state_home) if state_home else Path.home() / ".local" / "state"
@@ -51,7 +65,9 @@ def valid_number(value: Any) -> bool:
     )
 
 
-def clean_rate_limits(rate_limits: Any, now: float) -> dict[str, dict[str, int | float]]:
+def clean_rate_limits(
+    rate_limits: Any, now: float
+) -> dict[str, dict[str, int | float]]:
     if not isinstance(rate_limits, dict):
         return {}
 
@@ -106,9 +122,9 @@ def _store_windows(
 
 
 def _read_cached_entry(
-    path: Path, now: float, max_age: float
+    path: Path, now: float
 ) -> tuple[float, dict[str, dict[str, int | float]]] | None:
-    """Return (captured_at, windows) for a cache with still-open windows."""
+    """Return windows valid at capture time, including historical observations."""
     try:
         cached = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
@@ -116,20 +132,12 @@ def _read_cached_entry(
     if not isinstance(cached, dict):
         return None
     captured_at = cached.get("captured_at")
-    if not valid_number(captured_at) or not 0 <= now - captured_at <= max_age:
+    if not valid_number(captured_at) or not 0 <= captured_at <= now:
         return None
-    windows = clean_rate_limits(cached.get("rate_limits"), now)
+    windows = clean_rate_limits(cached.get("rate_limits"), captured_at)
     if not windows:
         return None
     return captured_at, windows
-
-
-def _read_cached_windows(
-    path: Path, now: float, max_age: float
-) -> dict[str, dict[str, int | float]] | None:
-    """Return only the windows of a fresh-enough cache capture."""
-    entry = _read_cached_entry(path, now, max_age)
-    return entry[1] if entry else None
 
 
 def capture_statusline_payload(payload: Any, now: float | None = None) -> bool:
@@ -158,13 +166,20 @@ def oauth_access_token(now: float) -> str | None:
     oauth = credentials.get("claudeAiOauth")
     if not isinstance(oauth, dict):
         return None
-    token = oauth.get("accessToken")
-    if not isinstance(token, str) or not token.strip():
-        return None
     expires_at = oauth.get("expiresAt")
     if valid_number(expires_at) and expires_at / 1000.0 <= now:
-        return None
-    return token
+        # Claude Code and quota-axi already coordinate rotation of the shared
+        # login. Only inspect presence here. A competing exchange could spend
+        # the same rotating refresh token and invalidate the live session.
+        refresh_present = any(
+            isinstance(oauth.get(key), str) and oauth[key].strip()
+            for key in ("refreshToken", "refresh_token")
+        )
+        raise OAuthAuthenticationError(
+            "auth_refresh_required" if refresh_present else "auth_expired"
+        )
+    token = oauth.get("accessToken")
+    return token if isinstance(token, str) and token.strip() else None
 
 
 def fetch_oauth_windows(now: float) -> dict[str, dict[str, int | float]] | None:
@@ -180,9 +195,14 @@ def fetch_oauth_windows(now: float) -> dict[str, dict[str, int | float]] | None:
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with USAGE_OPENER.open(request, timeout=4) as response:
             payload = json.loads(response.read())
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, UnicodeError):
+    except urllib.error.HTTPError as error:
+        with error:
+            if error.code == 401:
+                raise OAuthAuthenticationError("auth_rejected") from None
+        return None
+    except (OSError, ValueError, http.client.HTTPException):
         return None
     if not isinstance(payload, dict):
         return None
@@ -201,7 +221,9 @@ def fetch_oauth_windows(now: float) -> dict[str, dict[str, int | float]] | None:
             epoch: float | None = None
             if isinstance(resets_at, str):
                 try:
-                    epoch = dt.datetime.fromisoformat(resets_at.replace("Z", "+00:00")).timestamp()
+                    epoch = dt.datetime.fromisoformat(
+                        resets_at.replace("Z", "+00:00")
+                    ).timestamp()
                 except ValueError:
                     epoch = None
             elif valid_number(resets_at):
@@ -215,22 +237,22 @@ def fetch_oauth_windows(now: float) -> dict[str, dict[str, int | float]] | None:
     return windows or None
 
 
-def read_quota(now: float | None = None) -> dict[str, dict[str, int | float]] | None:
-    """Return the freshest trustworthy windows.
-
-    The official usage endpoint answers first (rate-limited by its own
-    10-minute cache); a fresh-enough status-line capture is only consulted
-    when OAuth cannot deliver (no stored credentials, network down).
-    """
+def read_quota(now: float | None = None) -> dict[str, Any]:
+    """Return current measurements or a status without spendable percentages."""
     current_time = dt.datetime.now(dt.timezone.utc).timestamp() if now is None else now
+    cached_oauth = _read_cached_entry(oauth_state_path(), current_time)
+    if cached_oauth and current_time - cached_oauth[0] <= OAUTH_MAX_AGE_SECONDS:
+        windows = clean_rate_limits(cached_oauth[1], current_time)
+        if windows:
+            return windows
 
-    cached_oauth = _read_cached_windows(
-        oauth_state_path(), current_time, OAUTH_MAX_AGE_SECONDS
-    )
-    if cached_oauth:
-        return cached_oauth
+    auth_status = None
+    try:
+        windows = fetch_oauth_windows(current_time)
+    except OAuthAuthenticationError as error:
+        auth_status = str(error)
+        windows = None
 
-    windows = fetch_oauth_windows(current_time)
     if windows is not None:
         try:
             _store_windows(oauth_state_path(), windows, current_time)
@@ -238,22 +260,34 @@ def read_quota(now: float | None = None) -> dict[str, dict[str, int | float]] | 
             pass
         return windows
 
-    # OAuth unavailable (network down, rate limit, expired token): fall back
-    # to the freshest honest capture. An expired-TTL OAuth answer with
-    # still-open windows can be hours newer than any status-line capture and
-    # must not be shadowed by it, or a drained week would resurface as the
-    # old pre-drain percentage (CodeRabbit finding, 2026-11-09).
-    candidates = [
-        entry
-        for entry in (
-            _read_cached_entry(oauth_state_path(), current_time, MAX_AGE_SECONDS),
-            _read_cached_entry(state_path(), current_time, MAX_AGE_SECONDS),
+    # Keep one authoritative observation. A newer OAuth capture can supersede
+    # an older status line even after the OAuth capture's freshness TTL.
+    cached_statusline = _read_cached_entry(state_path(), current_time)
+    observations = []
+    for cached, max_age in (
+        (cached_oauth, OAUTH_MAX_AGE_SECONDS),
+        (cached_statusline, MAX_AGE_SECONDS),
+    ):
+        if cached is not None:
+            captured_at, historical_windows = cached
+            open_windows = clean_rate_limits(historical_windows, current_time)
+            observations.append((captured_at, open_windows, max_age))
+
+    result: dict[str, Any] = {"status": auth_status or "unavailable"}
+    if observations:
+        captured_at, open_windows, max_age = max(
+            observations, key=lambda entry: (bool(entry[1]), entry[0])
         )
-        if entry is not None
-    ]
-    if candidates:
-        return max(candidates, key=lambda entry: entry[0])[1]
-    return None
+        if (
+            auth_status is None
+            and open_windows
+            and current_time - captured_at <= max_age
+        ):
+            return open_windows
+        cache_status = "stale" if open_windows else "expired"
+        result["cache_status" if auth_status else "status"] = cache_status
+        result["last_observed_at"] = captured_at
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:

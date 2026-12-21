@@ -1,7 +1,5 @@
 import ctypes
-import os
 import sys
-import time
 from PIL import ImageGrab
 
 user32 = ctypes.windll.user32

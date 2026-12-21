@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -53,7 +52,8 @@ class QwenUsagePipelineTests(unittest.TestCase):
         def fake_gateway(cookie, sec_token, endpoint):
             return usage if endpoint == "usage" else subscription
 
-        fake_request = lambda *args, **kwargs: b'{"data": {"secToken": "test-token"}}'
+        def fake_request(*args, **kwargs):
+            return b'{"data": {"secToken": "test-token"}}'
         with patch.object(qwen_quota, "request", fake_request), patch.object(
             qwen_quota, "gateway_call", side_effect=fake_gateway
         ):
@@ -79,7 +79,8 @@ class QwenUsagePipelineTests(unittest.TestCase):
         def fake_gateway(cookie, sec_token, endpoint):
             return usage if endpoint == "usage" else subscription
 
-        fake_request = lambda *args, **kwargs: b'{"data": {"secToken": "test-token"}}'
+        def fake_request(*args, **kwargs):
+            return b'{"data": {"secToken": "test-token"}}'
         with patch.object(qwen_quota, "request", fake_request), patch.object(
             qwen_quota, "gateway_call", side_effect=fake_gateway
         ):
@@ -89,14 +90,16 @@ class QwenUsagePipelineTests(unittest.TestCase):
         self.assertNotIn("cycle_days", result["week"])
 
     def test_usage_endpoint_failure_yields_no_result(self) -> None:
-        fake_request = lambda *args, **kwargs: b'{"data": {"secToken": "test-token"}}'
+        def fake_request(*args, **kwargs):
+            return b'{"data": {"secToken": "test-token"}}'
         with patch.object(qwen_quota, "request", fake_request), patch.object(
             qwen_quota, "gateway_call", return_value=None
         ):
             self.assertIsNone(qwen_quota.usage_with_cookie("cookie"))
 
     def test_missing_sec_token_never_reaches_the_gateway(self) -> None:
-        fake_request = lambda *args, **kwargs: b'{"data": {}}'
+        def fake_request(*args, **kwargs):
+            return b'{"data": {}}'
         with patch.object(qwen_quota, "request", fake_request), patch.object(
             qwen_quota, "gateway_call"
         ) as gateway:
