@@ -2406,6 +2406,7 @@ def _empty_blocked_stale_state() -> dict[str, Any]:
         "blocked": {},
         "drain_announcements": {},
         "pending_handover": {},
+        "escalated_epochs": {},
     }
 
 
@@ -2421,7 +2422,7 @@ def _load_blocked_stale_state() -> dict[str, Any]:
     if not isinstance(raw, dict):
         return _empty_blocked_stale_state()
     out = _empty_blocked_stale_state()
-    for key in ("blocked", "drain_announcements", "pending_handover"):
+    for key in ("blocked", "drain_announcements", "pending_handover", "escalated_epochs"):
         val = raw.get(key)
         if isinstance(val, dict):
             out[key] = val
@@ -2434,6 +2435,7 @@ def _save_blocked_stale_state(data: dict[str, Any], *, fail_soft: bool = False) 
         "blocked": data.get("blocked") if isinstance(data.get("blocked"), dict) else {},
         "drain_announcements": data.get("drain_announcements") if isinstance(data.get("drain_announcements"), dict) else {},
         "pending_handover": data.get("pending_handover") if isinstance(data.get("pending_handover"), dict) else {},
+        "escalated_epochs": data.get("escalated_epochs") if isinstance(data.get("escalated_epochs"), dict) else {},
     }
     try:
         atomic_write(
@@ -4365,7 +4367,11 @@ def _sync_quotas_after_switch(
     )
 
 
-def _flush_pending_handovers_if_any() -> int:
+def _flush_pending_handovers_if_any(
+    *,
+    defer_epoch: float | None = None,
+    deferred_escalations: list[dict[str, Any]] | None = None,
+) -> int:
     """Stellt offen gebliebene Drain-Handovers (status == 'handover_pending') zu und räumt abgelaufene Einträge auf.
 
     Instanziiert weder HerdrCli noch time.monotonic(), solange pending_handover leer ist.
@@ -4404,6 +4410,7 @@ def _flush_pending_handovers_if_any() -> int:
         pending = state.get("pending_handover") or {}
         dirty = False
         now = time.time()
+        epoch_failures: dict[str, tuple[float | None, list[dict[str, Any]]]] = {}
         for pid_key, info in list(pending.items()):
             if not isinstance(info, dict):
                 pending.pop(pid_key, None)
@@ -4419,9 +4426,27 @@ def _flush_pending_handovers_if_any() -> int:
             if st == "killing":
                 if age_s >= 300.0:
                     info["status"] = "bounce_failed"
-                    _escalate_drain_failure_to_nr1(
-                        pid_key, None, info.get("stopped_processes") or [], "aborted_during_kill", info.get("cwd")
-                    )
+                    item_epoch = info.get("switch_epoch")
+                    fail_item: dict[str, Any] = {
+                        "kind": "drain_failure",
+                        "pane_id": pid_key,
+                        "tab_label": None,
+                        "stopped_processes": info.get("stopped_processes") or [],
+                        "reason": "aborted_during_kill",
+                        "cwd": info.get("cwd"),
+                    }
+                    if (
+                        deferred_escalations is not None
+                        and defer_epoch is not None
+                        and item_epoch is not None
+                        and _escalation_epoch_key(item_epoch) == _escalation_epoch_key(defer_epoch)
+                    ):
+                        deferred_escalations.append(fail_item)
+                    else:
+                        ek = _escalation_epoch_key(item_epoch)
+                        if ek not in epoch_failures:
+                            epoch_failures[ek] = (item_epoch, [])
+                        epoch_failures[ek][1].append(fail_item)
                     dirty = True
                 continue
             if st != "handover_pending":
@@ -4454,12 +4479,214 @@ def _flush_pending_handovers_if_any() -> int:
             else:
                 info["attempts"] = attempts + 1
                 dirty = True
+        for ep, ep_items in epoch_failures.values():
+            _sent_ok, esc_dirty = _flush_blocked_escalation_digest(
+                state,
+                ep_items,
+                switch_epoch=ep,
+            )
+            if esc_dirty:
+                dirty = True
         if dirty:
             _save_blocked_stale_state(state, fail_soft=True)
     finally:
         with contextlib.suppress(OSError):
             os.close(lock_fd)
     return sent_count
+
+
+_ESCALATION_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)(--?(?:token|secret|password|passwd|api[-_]?key|auth|bearer|credential)[=:\s]+)\S+"
+)
+_ESCALATION_BEARER_RE = re.compile(r"(?i)(bearer\s+)\S+")
+_ESCALATION_TOKEN_RE = re.compile(
+    r"\b(?:ya29\.[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|"
+    r"AIza[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,512}\.[A-Za-z0-9_-]{10,512}\.[A-Za-z0-9_-]{10,512})\b"
+)
+_ESCALATION_REDACT_MAX_CHARS = 2048
+_ESCALATION_DIGEST_MAX_BYTES = 48 * 1024
+
+
+def _redact_escalation_text(text: str) -> str:
+    """Entfernt versehentlich in Prozess-Kommandozeilen sichtbare Tokens oder Secrets."""
+    raw = text
+    if len(raw) > _ESCALATION_REDACT_MAX_CHARS:
+        raw = raw[:_ESCALATION_REDACT_MAX_CHARS] + "…"
+    cleaned = _ESCALATION_SECRET_ASSIGN_RE.sub(r"\1<redacted>", raw)
+    cleaned = _ESCALATION_BEARER_RE.sub(r"\1<redacted>", cleaned)
+    return _ESCALATION_TOKEN_RE.sub("<redacted>", cleaned)
+
+
+def _escalation_epoch_key(switch_epoch: float | None) -> str:
+    if switch_epoch is None:
+        return "none"
+    try:
+        return repr(float(switch_epoch))
+    except (TypeError, ValueError):
+        return str(switch_epoch)
+
+
+def _is_epoch_escalated(blocked_state: dict[str, Any] | None, switch_epoch: float | None) -> bool:
+    if not isinstance(blocked_state, dict):
+        return False
+    epochs = blocked_state.get("escalated_epochs")
+    if not isinstance(epochs, dict):
+        return False
+    rec = epochs.get(_escalation_epoch_key(switch_epoch))
+    return isinstance(rec, dict) and rec.get("escalated_at") is not None
+
+
+def _prune_escalated_epochs(
+    blocked_state: dict[str, Any],
+    *,
+    keep_epoch: float | None = None,
+    now: float | None = None,
+) -> bool:
+    epochs = blocked_state.get("escalated_epochs")
+    if not isinstance(epochs, dict) or not epochs:
+        return False
+    cur_now = time.time() if now is None else now
+    keep_key = _escalation_epoch_key(keep_epoch) if keep_epoch is not None else None
+    changed = False
+    for ek, info in list(epochs.items()):
+        if ek == keep_key:
+            continue
+        if not isinstance(info, dict):
+            epochs.pop(ek, None)
+            changed = True
+            continue
+        esc_at = info.get("escalated_at")
+        try:
+            age_s = cur_now - float(esc_at)
+        except (TypeError, ValueError):
+            epochs.pop(ek, None)
+            changed = True
+            continue
+        if age_s >= 7 * DAY_S:
+            epochs.pop(ek, None)
+            changed = True
+    return changed
+
+
+def _dedupe_escalation_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        pane_id = str(item.get("pane_id") or "").strip()
+        if not pane_id or pane_id in seen:
+            continue
+        seen.add(pane_id)
+        out.append(item)
+    return out
+
+
+def _format_blocked_escalation_item(item: dict[str, Any]) -> str:
+    pane_id = str(item.get("pane_id") or "?")
+    lbl = _redact_escalation_text(str(item.get("tab_label") or pane_id))
+    if item.get("kind") == "drain_failure":
+        reason = _redact_escalation_text(str(item.get("reason") or "drain_failed"))
+        desc_str = _redact_escalation_text(_format_descendant_summary(item.get("stopped_processes") or []))
+        return f"- {lbl} ({pane_id}) [drain_failed/{reason}]: Beendete Prozesse: {desc_str}."
+    agy_pid = item.get("agy_pid")
+    pid_part = f"PID {agy_pid}" if agy_pid is not None else "PID -"
+    severity = str(item.get("severity") or "stale")
+    detected_reason = str(item.get("detected_reason") or "blocked")
+    blockers = item.get("blockers") or []
+    blocker_str = ", ".join(_redact_escalation_text(str(b)) for b in blockers) or detected_reason
+    extra_detail = item.get("extra_detail")
+    detail_suffix = f" ({_redact_escalation_text(str(extra_detail))})" if extra_detail else ""
+    active_descendants = item.get("active_descendants") or []
+    desc_str = (
+        _redact_escalation_text(_format_descendant_summary(active_descendants))
+        if active_descendants
+        else "keine"
+    )
+    return (
+        f"- {lbl} ({pane_id}, {pid_part}) [{severity}/{detected_reason}]: "
+        f"{blocker_str}{detail_suffix}. Kindprozesse: {desc_str}."
+    )
+
+
+def _format_blocked_escalation_digest(items: list[dict[str, Any]], *, switch_epoch: float | None) -> str:
+    deduped = _dedupe_escalation_items(items)
+    epoch_label = str(int(switch_epoch)) if isinstance(switch_epoch, (int, float)) else "unbekannt"
+    noun = "Alt-Pane" if len(deduped) == 1 else "Alt-Panes"
+    header = f"AGY-Kontowechsel Sammelbericht (Epoche {epoch_label}, {len(deduped)} blockierte {noun}):"
+    lines = [header]
+    used_bytes = len(header.encode("utf-8"))
+    for idx, item in enumerate(deduped):
+        line = _format_blocked_escalation_item(item)
+        line_bytes = len(line.encode("utf-8")) + 1
+        if idx > 0 and used_bytes + line_bytes > _ESCALATION_DIGEST_MAX_BYTES:
+            remaining = len(deduped) - idx
+            lines.append(f"- ... (+{remaining} weitere, siehe `llm-account status`)")
+            break
+        lines.append(line)
+        used_bytes += line_bytes
+    return "\n".join(lines)
+
+
+def _flush_blocked_escalation_digest(
+    blocked_state: dict[str, Any] | None,
+    items: list[dict[str, Any]],
+    *,
+    switch_epoch: float | None,
+    cwd: str | None = None,
+) -> tuple[bool, bool]:
+    """Sendet höchstens einen gebündelten Sammelbericht pro Kontowechsel-Epoche an nr1."""
+    deduped = _dedupe_escalation_items(items)
+    if not deduped:
+        return False, False
+    if blocked_state is not None and _is_epoch_escalated(blocked_state, switch_epoch):
+        return False, False
+    eff_cwd = cwd or next((it.get("cwd") for it in deduped if it.get("cwd")), None)
+    digest_msg = _format_blocked_escalation_digest(deduped, switch_epoch=switch_epoch)
+    ok, _detail = _send_herdr_message(
+        "nr1",
+        digest_msg,
+        betreff=DRAIN_ESCALATION_BETREFF,
+        cwd=eff_cwd,
+        no_ring=True,
+    )
+    if not ok:
+        return False, False
+    if blocked_state is None:
+        return True, False
+    now = time.time()
+    blocked_map = blocked_state.get("blocked")
+    if isinstance(blocked_map, dict):
+        for item in deduped:
+            entry = blocked_map.get(item["pane_id"])
+            if isinstance(entry, dict):
+                entry["escalated_at"] = now
+    epochs = blocked_state.setdefault("escalated_epochs", {})
+    epochs[_escalation_epoch_key(switch_epoch)] = {
+        "switch_epoch": switch_epoch,
+        "escalated_at": now,
+        "pane_count": len(deduped),
+        "pane_ids": [it["pane_id"] for it in deduped],
+    }
+    _prune_escalated_epochs(blocked_state, keep_epoch=switch_epoch, now=now)
+    return True, True
+
+
+def _flush_and_save_pending_escalations(
+    pending_escalations: list[dict[str, Any]],
+    *,
+    switch_epoch: float | None,
+) -> None:
+    if not pending_escalations:
+        return
+    state = _load_blocked_stale_state()
+    _sent_ok, dirty = _flush_blocked_escalation_digest(
+        state,
+        pending_escalations,
+        switch_epoch=switch_epoch,
+    )
+    if dirty:
+        _save_blocked_stale_state(state, fail_soft=True)
 
 
 def _record_and_maybe_escalate_blocked_pane(
@@ -4476,8 +4703,9 @@ def _record_and_maybe_escalate_blocked_pane(
     cwd: str | None,
     extra_detail: str | None = None,
     pane_status: str | None = None,
+    pending_escalations: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """Erfasst eine blockierte Stale-Pane in blocked_state und eskaliert dedupliziert an nr1.
+    """Erfasst eine blockierte Stale-Pane in blocked_state und eskaliert dedupliziert/gebündelt an nr1.
 
     Eine regulär arbeitende Pane bei switch_epoch ohne Kindprozesse eskaliert erst nach
     WORKING_SWITCH_ESCALATE_AFTER_S; urgent, Kindprozesse und Zombie-Working bleiben bei DRAIN_ESCALATE_AFTER_S.
@@ -4518,6 +4746,7 @@ def _record_and_maybe_escalate_blocked_pane(
     }
     if extra_detail:
         entry["detail"] = extra_detail
+    blocked_map[pane_id] = entry
 
     # Regulär arbeitende Panes bei switch_epoch sind kein Hänger: erst nach 60 Min. eskalieren (Zombie-Working).
     is_regular_working_switch = (
@@ -4527,29 +4756,33 @@ def _record_and_maybe_escalate_blocked_pane(
         and not active_descendants
     )
     escalate_after = WORKING_SWITCH_ESCALATE_AFTER_S if is_regular_working_switch else DRAIN_ESCALATE_AFTER_S
-    should_escalate = escalated_at is None and (
-        severity == "urgent" or (now - first_seen) >= escalate_after
+    should_escalate = (
+        not _is_epoch_escalated(blocked_state, switch_epoch)
+        and escalated_at is None
+        and (severity == "urgent" or (now - first_seen) >= escalate_after)
     )
     if should_escalate:
-        lbl = tab_label or pane_id
-        blocker_str = ", ".join(str(b) for b in blockers) or detected_reason
-        desc_str = _format_descendant_summary(active_descendants) if active_descendants else "keine"
-        detail_suffix = f" ({extra_detail})" if extra_detail else ""
-        msg = (
-            f"Alt-Pane {lbl} ({pane_id}, PID {agy_pid}) ist beim AGY-Kontowechsel blockiert "
-            f"[{severity}/{detected_reason}]: {blocker_str}{detail_suffix}. "
-            f"Kindprozesse: {desc_str}."
-        )
-        ok, _detail = _send_herdr_message(
-            "nr1",
-            msg,
-            betreff=DRAIN_ESCALATION_BETREFF,
-            cwd=cwd,
-            no_ring=True,
-        )
-        if ok:
-            entry["escalated_at"] = now
-    blocked_map[pane_id] = entry
+        esc_item: dict[str, Any] = {
+            "kind": "blocked",
+            "pane_id": pane_id,
+            "agy_pid": agy_pid,
+            "tab_label": tab_label,
+            "severity": severity,
+            "detected_reason": detected_reason,
+            "blockers": list(blockers),
+            "active_descendants": entry["active_descendants"],
+            "extra_detail": extra_detail,
+            "cwd": cwd,
+        }
+        if pending_escalations is not None:
+            pending_escalations.append(esc_item)
+        else:
+            _flush_blocked_escalation_digest(
+                blocked_state,
+                [esc_item],
+                switch_epoch=switch_epoch,
+                cwd=cwd,
+            )
     return True
 
 
@@ -4559,20 +4792,39 @@ def _escalate_drain_failure_to_nr1(
     stopped_processes: list[dict[str, Any]],
     reason: str,
     cwd: str | None,
+    *,
+    blocked_state: dict[str, Any] | None = None,
+    switch_epoch: float | None = None,
+    pending_escalations: list[dict[str, Any]] | None = None,
 ) -> bool:
-    lbl = tab_label or pane_id
-    msg = (
-        f"Drain-Bounce für {lbl} ({pane_id}) nach Beenden der Hintergrundprozesse fehlgeschlagen ({reason}). "
-        f"Beendete Prozesse: {_format_descendant_summary(stopped_processes)}. Bitte prüfen."
-    )
-    ok, _detail = _send_herdr_message(
-        "nr1",
-        msg,
-        betreff=DRAIN_ESCALATION_BETREFF,
+    item: dict[str, Any] = {
+        "kind": "drain_failure",
+        "pane_id": pane_id,
+        "tab_label": tab_label,
+        "stopped_processes": [
+            {
+                "pid": d.get("pid"),
+                "cmd": d.get("cmd"),
+                "cwd": d.get("cwd"),
+                "age_s": d.get("age_s"),
+            }
+            for d in (stopped_processes or [])
+            if isinstance(d, dict)
+        ],
+        "reason": reason,
+        "cwd": cwd,
+    }
+    if pending_escalations is not None:
+        if blocked_state is None or not _is_epoch_escalated(blocked_state, switch_epoch):
+            pending_escalations.append(item)
+        return True
+    sent_ok, _dirty = _flush_blocked_escalation_digest(
+        blocked_state,
+        [item],
+        switch_epoch=switch_epoch,
         cwd=cwd,
-        no_ring=True,
     )
-    return ok
+    return sent_ok
 
 
 def _wait_statusline_settle_after_kill(
@@ -4616,6 +4868,7 @@ def _attempt_drain_bounce(
     remaining_s_fn: Any,
     reg_block: dict[str, Any],
     quotas_snap: dict[str, Any] | None,
+    pending_escalations: list[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Deterministischer 4-Schritte-Drain-Bounce für ruhige, unfokussierte Panes mit Kindprozessen.
 
@@ -4732,7 +4985,14 @@ def _attempt_drain_bounce(
         pending_map[pane_id]["status"] = "bounce_failed"
         _save_blocked_stale_state(blocked_state, fail_soft=True)
         _escalate_drain_failure_to_nr1(
-            pane_id, plan.get("tab_label"), snapshot_items, "descendants_survived_sigkill", plan.get("cwd")
+            pane_id,
+            plan.get("tab_label"),
+            snapshot_items,
+            "descendants_survived_sigkill",
+            plan.get("cwd"),
+            blocked_state=blocked_state,
+            switch_epoch=current_switch_epoch,
+            pending_escalations=pending_escalations,
         )
         return "skipped", {
             "pane_id": pane_id,
@@ -4749,7 +5009,14 @@ def _attempt_drain_bounce(
         pending_map[pane_id]["status"] = "bounce_failed"
         _save_blocked_stale_state(blocked_state, fail_soft=True)
         _escalate_drain_failure_to_nr1(
-            pane_id, plan.get("tab_label"), snapshot_items, settle_reason, plan.get("cwd")
+            pane_id,
+            plan.get("tab_label"),
+            snapshot_items,
+            settle_reason,
+            plan.get("cwd"),
+            blocked_state=blocked_state,
+            switch_epoch=current_switch_epoch,
+            pending_escalations=pending_escalations,
         )
         return "skipped", {
             "pane_id": pane_id,
@@ -4778,7 +5045,14 @@ def _attempt_drain_bounce(
         pending_map[pane_id]["status"] = "bounce_failed"
         _save_blocked_stale_state(blocked_state, fail_soft=True)
         _escalate_drain_failure_to_nr1(
-            pane_id, plan.get("tab_label"), snapshot_items, f"replan_failed:{exc}", plan.get("cwd")
+            pane_id,
+            plan.get("tab_label"),
+            snapshot_items,
+            f"replan_failed:{exc}",
+            plan.get("cwd"),
+            blocked_state=blocked_state,
+            switch_epoch=current_switch_epoch,
+            pending_escalations=pending_escalations,
         )
         return "skipped", {
             "pane_id": pane_id,
@@ -4797,6 +5071,9 @@ def _attempt_drain_bounce(
             snapshot_items,
             "replan_blocked:" + ",".join(str(b) for b in fail_blockers),
             plan.get("cwd"),
+            blocked_state=blocked_state,
+            switch_epoch=current_switch_epoch,
+            pending_escalations=pending_escalations,
         )
         return "skipped", {
             "pane_id": pane_id,
@@ -4826,7 +5103,14 @@ def _attempt_drain_bounce(
         pending_map[pane_id]["status"] = "bounce_failed"
         _save_blocked_stale_state(blocked_state, fail_soft=True)
         _escalate_drain_failure_to_nr1(
-            pane_id, plan.get("tab_label"), snapshot_items, f"execute_bounce_failed:{exc}", plan.get("cwd")
+            pane_id,
+            plan.get("tab_label"),
+            snapshot_items,
+            f"execute_bounce_failed:{exc}",
+            plan.get("cwd"),
+            blocked_state=blocked_state,
+            switch_epoch=current_switch_epoch,
+            pending_escalations=pending_escalations,
         )
         return "skipped", {"pane_id": pane_id, "pid": agy_pid, "status": "error", "error": str(exc)}
 
@@ -4849,6 +5133,9 @@ def _attempt_drain_bounce(
             snapshot_items,
             f"bounce_status:{res.get('status')}:{res.get('stage')}",
             plan.get("cwd"),
+            blocked_state=blocked_state,
+            switch_epoch=current_switch_epoch,
+            pending_escalations=pending_escalations,
         )
     return "bounced", {
         "pane_id": pane_id,
@@ -4880,9 +5167,14 @@ def _run_autoswitch_phase3_bounces(
             "skipped_reason": "no_bounce",
             "stopped_reason": None,
         }
+    pending_escalations: list[dict[str, Any]] = []
     if not dry_run and max_bounces > 0:
-        _flush_pending_handovers_if_any()
+        _flush_pending_handovers_if_any(
+            defer_epoch=current_switch_epoch,
+            deferred_escalations=pending_escalations,
+        )
     if current_switch_epoch is None:
+        _flush_and_save_pending_escalations(pending_escalations, switch_epoch=current_switch_epoch)
         return [], {
             "enabled": True,
             "stale_count": 0,
@@ -4892,6 +5184,7 @@ def _run_autoswitch_phase3_bounces(
         }
     stale_panes = find_stale_panes(proc_root(), current_switch_epoch)
     if not stale_panes:
+        _flush_and_save_pending_escalations(pending_escalations, switch_epoch=current_switch_epoch)
         return [], {
             "enabled": True,
             "stale_count": 0,
@@ -5121,6 +5414,7 @@ def _run_autoswitch_phase3_bounces(
                         active_descendants=plan.get("active_descendants") or [],
                         cwd=plan.get("cwd"),
                         pane_status=plan.get("pane_status"),
+                        pending_escalations=pending_escalations,
                     ) or blocked_dirty
                 bounces.append({
                     "pane_id": pane_id,
@@ -5160,6 +5454,7 @@ def _run_autoswitch_phase3_bounces(
                         remaining_s_fn=_remaining_s,
                         reg_block=reg_block_p3,
                         quotas_snap=quotas_snap_p3,
+                        pending_escalations=pending_escalations,
                     )
                     if outcome == "budget_stop":
                         stopped_reason = "wallclock_budget_reached"
@@ -5187,6 +5482,7 @@ def _run_autoswitch_phase3_bounces(
                         cwd=plan.get("cwd"),
                         extra_detail=extra_detail,
                         pane_status=plan.get("pane_status"),
+                        pending_escalations=pending_escalations,
                     ) or blocked_dirty
                 skip_entry: dict[str, Any] = {
                     "pane_id": pane_id,
@@ -5250,6 +5546,13 @@ def _run_autoswitch_phase3_bounces(
                 "large_db_warning": bool(plan.get("large_db_warning")),
             })
         if track_blocked:
+            _sent_ok, esc_dirty = _flush_blocked_escalation_digest(
+                blocked_state,
+                pending_escalations,
+                switch_epoch=current_switch_epoch,
+            )
+            if esc_dirty:
+                blocked_dirty = True
             for section in ("blocked", "drain_announcements"):
                 sec_map = blocked_state.get(section) or {}
                 for pid_key, info in list(sec_map.items()):
@@ -5261,6 +5564,8 @@ def _run_autoswitch_phase3_bounces(
                     if pair not in stale_pane_pids:
                         sec_map.pop(pid_key, None)
                         blocked_dirty = True
+            if _prune_escalated_epochs(blocked_state, keep_epoch=current_switch_epoch):
+                blocked_dirty = True
             if blocked_dirty:
                 _save_blocked_stale_state(blocked_state, fail_soft=True)
     finally:
