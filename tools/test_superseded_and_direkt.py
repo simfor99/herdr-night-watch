@@ -732,13 +732,13 @@ def test_every_message_to_a_physical_pane_id_in_the_source_uses_direkt():
         assert isinstance(target, ast.Name), ast.unparse(node)
         assert isinstance(keywords.get("direkt"), ast.Constant) and keywords["direkt"].value is True, ast.unparse(node)
         checked += 1
-    # Drain-Warnung und Drain-Handover gehen an physische Panes; die zwei nr1-Eskalationen behalten die Umleitung.
+    # Drain-Warnung und Drain-Handover gehen an physische Panes; der gebündelte nr1-Sammelbericht behält die Umleitung.
     all_calls = [
         n for n in ast.walk(tree)
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_send_herdr_message"
     ]
     assert checked == 2
-    assert len(all_calls) == 4
+    assert len(all_calls) == 3
 
 
 # ---------------------------------------------------------------------------
