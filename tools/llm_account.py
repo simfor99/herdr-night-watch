@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -1708,7 +1709,56 @@ def fetch_provider_status(
     return snapshot
 
 
-def cmd_status(adapter: AgyAdapter, as_json: bool, write_quotas: bool) -> str:
+def _einzeiler(text: object, limit: int = 160) -> str:
+    """Fremdtext für die Ausgabe: eine Zeile ohne Steuerzeichen, höchstens `limit` Zeichen."""
+    roh = str(text)[: limit * 20]
+    # Leerraum zuerst: Zeilenumbruch und Tab sind selbst `Cc` und sollen Wörter weiter trennen.
+    sauber = "".join(
+        " " if c.isspace() else c for c in roh if c.isspace() or unicodedata.category(c) not in ("Cc", "Cf")
+    )
+    return " ".join(sauber.split())[:limit]
+
+
+def _partition_blocked_entries(
+    blocked_map: dict[Any, Any], live_pane_ids: set[str], agy_pane_ids: set[str]
+) -> tuple[list[tuple[Any, Any]], list[tuple[Any, Any]]]:
+    """Teilt `blocked` in (lebend, geister); Unklares gilt fail-closed als lebend."""
+    alive: list[tuple[Any, Any]] = []
+    ghosts: list[tuple[Any, Any]] = []
+    for pane_id, entry in blocked_map.items():
+        if (
+            not isinstance(pane_id, str)
+            or not pane_id.strip()
+            or pane_id != pane_id.strip()
+            or not isinstance(entry, dict)
+            or pane_id in live_pane_ids
+            or pane_id in agy_pane_ids
+        ):
+            alive.append((pane_id, entry))
+        else:
+            ghosts.append((pane_id, entry))
+    return alive, ghosts
+
+
+def _living_pane_ids(
+    herdr: Any = None, root: Path | None = None
+) -> tuple[set[str] | None, set[str] | None, str | None]:
+    """Nur lesend: Pane-IDs aus Herdr und aus laufenden AGY-Prozessen; bei Fehler (None, None, Grund)."""
+    try:
+        panes = (herdr if herdr is not None else HerdrCli()).pane_list()
+        if not isinstance(panes, list) or not all(isinstance(p, dict) for p in panes):
+            raise ValueError("herdr pane list lieferte keine Liste von Panes")
+        records = scan_agy_processes(root or proc_root())
+        herdr_ids, agy_ids = (
+            {r["pane_id"] for r in rows if isinstance(r.get("pane_id"), str) and r["pane_id"].strip()}
+            for rows in (panes, records)
+        )
+    except Exception as exc:  # Anzeigepflege: Keine Ausnahme darf cmd_status abbrechen.
+        return None, None, f"{type(exc).__name__}: {_einzeiler(exc)}"
+    return herdr_ids, agy_ids, None
+
+
+def cmd_status(adapter: AgyAdapter, as_json: bool, write_quotas: bool, herdr: Any = None) -> str:
     snapshot = fetch_provider_status(adapter, write_quotas=write_quotas)
     if as_json:
         return json.dumps(snapshot, indent=2, ensure_ascii=False)
@@ -1725,16 +1775,38 @@ def cmd_status(adapter: AgyAdapter, as_json: bool, write_quotas: bool) -> str:
     blocked_state = _load_blocked_stale_state()
     blocked_map = blocked_state.get("blocked") or {}
     handover_map = blocked_state.get("pending_handover") or {}
+    probe_error: str | None = None
     if blocked_map:
-        lines.append(f"Blockierte Alt-Panes ({len(blocked_map)}):")
-        for pid_key, info in sorted(blocked_map.items()):
-            lbl = info.get("tab_label") or pid_key
-            reasons = ", ".join(str(b) for b in (info.get("blockers") or [])) or str(info.get("reason") or "blocked")
-            lines.append(f"  {lbl} ({pid_key}): {reasons}")
+        shown, ghosts = list(blocked_map.items()), []
+        live_ids, agy_ids, probe_error = _living_pane_ids(herdr)
+        if probe_error is None:
+            shown, ghosts = _partition_blocked_entries(blocked_map, live_ids, agy_ids)
+        if shown:
+            lines.append(f"Blockierte Alt-Panes ({len(shown)}):")
+            for pid_key, info in sorted(shown):
+                if not isinstance(info, dict):
+                    lines.append(f"  {pid_key}: Eintrag unlesbar")
+                    continue
+                lbl = info.get("tab_label") or pid_key
+                blockers = info.get("blockers")
+                blockers = blockers if isinstance(blockers, list) else []
+                reasons = ", ".join(str(b) for b in blockers) or str(info.get("reason") or "blocked")
+                lines.append(f"  {lbl} ({pid_key}): {reasons}")
+        if ghosts:
+            ids = sorted(pane_id for pane_id, _ in ghosts)
+            ghost_ids = ", ".join(ids[:20])
+            if len(ids) > 20:
+                ghost_ids += f", … (+{len(ids) - 20} weitere)"
+            lines.append(f"Geschlossene Alt-Panes ohne lebenden Prozess ({len(ghosts)}): {ghost_ids}")
     if handover_map:
         lines.append(f"Offene Drain-Handovers ({len(handover_map)}):")
         for pid_key, info in sorted(handover_map.items()):
+            if not isinstance(info, dict):
+                lines.append(f"  {pid_key}: Eintrag unlesbar")
+                continue
             lines.append(f"  {pid_key}: status={info.get('status')}")
+    if probe_error is not None:
+        lines.append(f"Hinweis: lebende Panes nicht ermittelbar ({probe_error}); Alt-Panes ungeprüft.")
     return "\n".join(lines)
 
 
@@ -4828,6 +4900,59 @@ def _report_system_board(blocked_state: dict[str, Any]) -> bool:
     return done.returncode == 0
 
 
+def _prune_ghost_blocked_entries(herdr: Any = None, root: Path | None = None) -> dict[str, Any]:
+    """Entfernt aus `blocked` nur Einträge ohne Herdr-Pane und ohne AGY-Prozess; andere Maps bleiben."""
+
+    def result(ok: bool, removed: list[str] | None = None, error: str | None = None) -> dict[str, Any]:
+        return {"ok": ok, "removed": removed or [], "error": error}
+
+    blocked_map = _load_blocked_stale_state()["blocked"]
+    if not blocked_map:
+        return result(True)
+    live_ids, agy_ids, probe_error = _living_pane_ids(herdr, root)
+    if probe_error is not None:
+        return result(False, error=probe_error)
+    candidates = {pane_id for pane_id, _ in _partition_blocked_entries(blocked_map, live_ids, agy_ids)[1]}
+    if not candidates:
+        return result(True)
+    lock_fd = _try_acquire_bounce_lock()
+    if lock_fd is None:
+        return result(False, error="lock_busy")
+    try:
+        state = _load_blocked_stale_state()
+        # Nur Geister aus der ersten Sicht: später hinzugekommene Panes kennen die Live-Mengen noch nicht.
+        ghosts = _partition_blocked_entries(state["blocked"], live_ids, agy_ids)[1]
+        # Inhaltsgleich zum ersten Lesen: Eine wiederverwendete Pane-ID mit neuem Eintrag bleibt stehen.
+        removed = [pane_id for pane_id, entry in ghosts if pane_id in candidates and entry == blocked_map[pane_id]]
+        if not removed:
+            return result(True)
+        for pane_id in removed:
+            del state["blocked"][pane_id]
+        if not _save_blocked_stale_state(state, fail_soft=True):
+            return result(False, error="save_failed")
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(lock_fd)
+    # Ereignis und Tafel erst ohne Lock: Der Tafel-Subprozess kann bis zu 10 s laufen.
+    with contextlib.suppress(Exception):
+        log_event("prune_ghost_blocked_panes", removed=removed)
+    with contextlib.suppress(Exception):
+        _report_system_board(state)
+    return result(True, removed)
+
+
+def _prune_ghost_blocked_entries_safe(herdr: Any = None) -> None:
+    """Anzeigepflege: Kein Fehler darf den Auto-Switch-Lauf abbrechen oder verändern."""
+    try:
+        _prune_ghost_blocked_entries(herdr)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            print(
+                f"llm-account: Warnung: Geister-Bereinigung übersprungen ({type(exc).__name__}: {_einzeiler(exc)})",
+                file=sys.stderr,
+            )
+
+
 def _flush_blocked_escalation_digest(
     blocked_state: dict[str, Any] | None,
     items: list[dict[str, Any]],
@@ -6371,6 +6496,10 @@ def cmd_auto_switch(
 
     if not dry_run:
         _prune_provider_logs_safe(adapter)
+
+    # Geister in `blocked` einmal je Lauf entfernen, ganz am Ende: So zählt die Laufzeit nicht ins Wechsel-Delta.
+    if not dry_run and not no_bounce and (herdr is not None or proc_root() == Path(DEFAULT_PROC_ROOT)):
+        _prune_ghost_blocked_entries_safe(herdr)
 
     result = {
         "provider": adapter.name,
