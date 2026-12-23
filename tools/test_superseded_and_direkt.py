@@ -778,7 +778,7 @@ def test_regular_working_pane_at_switch_epoch_escalates_after_one_hour(monkeypat
 
     sends, state = _record(monkeypatch, reason="switch_epoch", status="working", descendants=[], age_s=age_s)
 
-    assert sends == ["nr1"]
+    assert sends == []  # Tafel statt Brief
     assert state["blocked"]["w1:p1"]["escalated_at"] == NOW
 
 
@@ -806,23 +806,26 @@ def test_urgent_reasons_still_escalate_immediately(monkeypatch, reason, status):
 def test_working_pane_with_active_descendants_keeps_the_15_minute_threshold(monkeypatch, age_s):
     assert la.DRAIN_ESCALATE_AFTER_S == 900.0
 
-    sends, _state = _record(monkeypatch, reason="switch_epoch", status="working", descendants=DESCENDANT, age_s=age_s)
+    sends, state = _record(monkeypatch, reason="switch_epoch", status="working", descendants=DESCENDANT, age_s=age_s)
 
-    assert sends == ["nr1"]
+    assert sends == []
+    assert state["blocked"]["w1:p1"]["escalated_at"] == NOW
 
 
 @pytest.mark.parametrize("age_s", [899, 900], ids=["899s", "900s"])
 def test_working_pane_without_descendants_stays_silent_at_the_old_15_minute_threshold(monkeypatch, age_s):
-    sends, _state = _record(monkeypatch, reason="switch_epoch", status="working", descendants=[], age_s=age_s)
+    sends, state = _record(monkeypatch, reason="switch_epoch", status="working", descendants=[], age_s=age_s)
 
     assert sends == []
+    assert state["blocked"]["w1:p1"]["escalated_at"] is None
 
 
 @pytest.mark.parametrize("status", ["idle", "done", None, "", "WORKING", "working "], ids=["idle", "done", "unbekannt", "leer", "gross", "leerzeichen"])
 def test_non_working_blocked_panes_keep_the_15_minute_threshold(monkeypatch, status):
-    sends, _state = _record(monkeypatch, reason="switch_epoch", status=status, descendants=[], age_s=1000)
+    sends, state = _record(monkeypatch, reason="switch_epoch", status=status, descendants=[], age_s=1000)
 
-    assert sends == ["nr1"]
+    assert sends == []
+    assert state["blocked"]["w1:p1"]["escalated_at"] == NOW
 
 
 def test_new_instance_of_the_same_pane_starts_with_a_fresh_first_seen(monkeypatch):
@@ -854,13 +857,13 @@ def test_escalation_message_names_pane_blockers_and_descendants(monkeypatch):
     }}}
     la._record_and_maybe_escalate_blocked_pane(
         state, pane_id="w1:p1", agy_pid=4242, switch_epoch=SWITCH_EPOCH, tab_label="#7 Bau",
-        role_profile="bauer", detected_reason="switch_epoch", blockers=["active_or_hung_descendant"],
+        role_profile="bauer", detected_reason="quota_reached", blockers=["active_or_hung_descendant"],
         active_descendants=DESCENDANT, cwd=None, pane_status="working", extra_detail="not_quiescent",
     )
 
     assert len(texts) == 1
     assert "#7 Bau (w1:p1, PID 4242)" in texts[0]
-    assert "[stale/switch_epoch]: active_or_hung_descendant (not_quiescent)" in texts[0]
+    assert "[urgent/quota_reached]: active_or_hung_descendant (not_quiescent)" in texts[0]
     assert "uvicorn" in texts[0]
 
 

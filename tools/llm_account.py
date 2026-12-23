@@ -4778,6 +4778,56 @@ def _blocked_entry_matches_item(
     return _blocked_entry_severity(entry) == str(item.get("severity") or "stale")
 
 
+def _is_board_only_item(item: dict[str, Any]) -> bool:
+    """Routine (blockiert, aber nicht dringend) steht auf der System-Tafel statt als Brief an nr1 (Track #755)."""
+    return item.get("kind") != "drain_failure" and str(item.get("severity") or "stale") == "stale"
+
+
+def _mark_board_only_items(
+    blocked_state: dict[str, Any], items: list[dict[str, Any]], *, switch_epoch: float | None
+) -> bool:
+    """Merkt Tafel-Einträge als gemeldet; ein Wechsel stale -> urgent wird weiterhin per Brief gemeldet."""
+    dirty = _nr1_outbox_drop(blocked_state, switch_epoch, {_escalation_item_key(it) for it in items})
+    blocked_map = blocked_state.get("blocked")
+    for item in items:
+        entry = blocked_map.get(item["pane_id"]) if isinstance(blocked_map, dict) else None
+        if (
+            isinstance(entry, dict)
+            and not entry.get("escalated_at")
+            and _blocked_entry_matches_item(entry, item, switch_epoch=switch_epoch)
+        ):
+            entry["escalated_at"] = time.time()
+            dirty = True
+    return dirty
+
+
+def _report_system_board(blocked_state: dict[str, Any]) -> bool:
+    """Schreibt die llm-account-Zeile der System-Tafel aus dem aktuellen Stand; Fehler stören den Lauf nicht."""
+    mothr_bin = os.environ.get("LLM_ACCOUNT_MOTHR_BIN", str(Path.home() / ".local" / "bin" / "mothr"))
+    if not mothr_bin:
+        return False
+    blocked_map = blocked_state.get("blocked")
+    stale = sorted(
+        str(pane_id)
+        for pane_id, entry in (blocked_map.items() if isinstance(blocked_map, dict) else ())
+        if isinstance(entry, dict) and entry.get("escalated_at") and _blocked_entry_severity(entry) == "stale"
+    )
+    detail = f"{len(stale)} blockierte Alt-Panes: {', '.join(stale)}" if stale else "keine blockierten Alt-Panes"
+    argv = [
+        mothr_bin, "fleet", "system-board", "report",
+        "--watcher=llm-account", "--source=agy-stale",
+        f"--status={'warn' if stale else 'ok'}", f"--detail={detail[:160]}",
+    ]
+    try:
+        done = subprocess.run(
+            argv, cwd=_wakeup_safe_cwd(None), env=_wakeup_clean_env(),
+            capture_output=True, text=True, timeout=10.0, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0
+
+
 def _flush_blocked_escalation_digest(
     blocked_state: dict[str, Any] | None,
     items: list[dict[str, Any]],
@@ -4787,13 +4837,20 @@ def _flush_blocked_escalation_digest(
 ) -> tuple[bool, bool]:
     """Sendet einen gebündelten Sammelbericht je Aufruf an nr1, nur mit noch nicht gemeldeten Einträgen.
 
+    Nicht dringende Blocker gehen nicht in den Brief, sondern auf die System-Tafel (_report_system_board).
+
     Erfolgreich gemeldete Einträge (je Epoche in escalated_epochs[...]["reported_keys"]) werden gemerkt und
     nicht erneut gesendet. Ausgelassene Einträge (Digest-Größenlimit) sowie Fehlerfälle bleiben in nr1_outbox
     und werden im nächsten Lauf zugestellt. Rückgabe: (gesendet, Zustand geändert).
     """
     deduped = _dedupe_escalation_items(items)
+    board_items = [it for it in deduped if _is_board_only_item(it)]
+    deduped = [it for it in deduped if not _is_board_only_item(it)]
+    board_dirty = bool(board_items) and blocked_state is not None and _mark_board_only_items(
+        blocked_state, board_items, switch_epoch=switch_epoch
+    )
     if not deduped:
-        return False, False
+        return False, board_dirty
     already_keys: set[str] = set()
     if blocked_state is not None:
         already_keys = {
@@ -4804,7 +4861,7 @@ def _flush_blocked_escalation_digest(
         deduped = [it for it in deduped if not _item_already_reported(blocked_state, switch_epoch, it)]
         if not deduped:
             dropped = _nr1_outbox_drop(blocked_state, switch_epoch, already_keys) if already_keys else False
-            return False, dropped
+            return False, dropped or board_dirty
     digest_msg, included, omitted = _format_blocked_escalation_digest_parts(deduped, switch_epoch=switch_epoch)
     eff_cwd = (
         cwd
@@ -4822,7 +4879,8 @@ def _flush_blocked_escalation_digest(
         return ok, False
     now = time.time()
     if not ok:
-        return False, _nr1_outbox_enqueue(blocked_state, deduped, switch_epoch=switch_epoch, now=now)
+        enqueued = _nr1_outbox_enqueue(blocked_state, deduped, switch_epoch=switch_epoch, now=now)
+        return False, enqueued or board_dirty
     included_keys = {_escalation_item_key(it) for it in included}
     _nr1_outbox_drop(blocked_state, switch_epoch, included_keys | already_keys)
     if omitted:
@@ -5360,6 +5418,8 @@ def _run_autoswitch_phase3_bounces(
     stale_panes = find_stale_panes(proc_root(), current_switch_epoch)
     if not stale_panes:
         _flush_and_save_pending_escalations(pending_escalations, switch_epoch=current_switch_epoch)
+        if not dry_run:
+            _report_system_board({})
         return [], {
             "enabled": True,
             "stale_count": 0,
@@ -5743,6 +5803,7 @@ def _run_autoswitch_phase3_bounces(
                 blocked_dirty = True
             if blocked_dirty:
                 _save_blocked_stale_state(blocked_state, fail_soft=True)
+            _report_system_board(blocked_state)
     finally:
         if bounce_lock_fd >= 0:
             with contextlib.suppress(OSError):

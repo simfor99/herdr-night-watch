@@ -12,3 +12,4 @@ import pytest
 @pytest.fixture(autouse=True)
 def _isolated_rollen_registry(tmp_path, monkeypatch):
     monkeypatch.setenv("HERDR_ROLLEN_PATH", str(tmp_path / "rollen.json"))
+    monkeypatch.setenv("LLM_ACCOUNT_MOTHR_BIN", "")  # kein Test schreibt auf die echte System-Tafel

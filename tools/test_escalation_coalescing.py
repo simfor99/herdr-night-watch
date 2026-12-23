@@ -487,6 +487,12 @@ def test_regular_working_panes_defer_then_coalesce_once_after_threshold(world, m
     sent: list[tuple[str, str]] = []
     monkeypatch.setattr(la, "_send_herdr_message", lambda t, msg, **_kw: sent.append((t, msg)) or (True, "sent"))
 
+    board: list[list[str]] = []
+    monkeypatch.setattr(
+        la, "_report_system_board",
+        lambda st: board.append(sorted(p for p, e in st.get("blocked", {}).items() if e.get("escalated_at"))) or True,
+    )
+
     now_val = 2000000.0
     monkeypatch.setattr(la.time, "time", lambda: now_val)
 
@@ -504,18 +510,17 @@ def test_regular_working_panes_defer_then_coalesce_once_after_threshold(world, m
         AD, current_switch_epoch=SWITCH_EPOCH, dry_run=False, no_bounce=False,
         max_bounces=2, quiet_recheck=0.0, herdr=herdr,
     )
-    assert len(sent) == 1
-    assert "5 blockierte Alt-Panes" in sent[0][1]
-    for idx in range(1, 6):
-        assert f"w1:p{idx}" in sent[0][1]
+    assert sent == []
+    assert board[-1] == [f"w1:p{idx}" for idx in range(1, 6)]
 
-    # t=+3665s: derselbe Epochenlauf -> 0 weitere Briefe
+    # t=+3665s: derselbe Epochenlauf -> weiter kein Brief, Tafelzeile bleibt
     now_val += 60.0
     la._run_autoswitch_phase3_bounces(
         AD, current_switch_epoch=SWITCH_EPOCH, dry_run=False, no_bounce=False,
         max_bounces=2, quiet_recheck=0.0, herdr=herdr,
     )
-    assert len(sent) == 1
+    assert sent == []
+    assert len(board[-1]) == 5
 
 
 def _stale_blocked_item(world, pane_id: str = "w1:p1", pid: int = 4101, severity: str = "stale") -> dict:
@@ -544,7 +549,7 @@ def test_drain_failure_after_harmless_stale_digest_in_same_epoch_is_reported(wor
 
     # 1. Harmlose stale-Meldung in der Epoche
     la._flush_blocked_escalation_digest(state, [_stale_blocked_item(world)], switch_epoch=SWITCH_EPOCH)
-    assert len(sent) == 1
+    assert sent == []
 
     # 2. Drain-Fehler derselben Pane in derselben Epoche: muss gemeldet werden
     drain_args = dict(
@@ -553,22 +558,22 @@ def test_drain_failure_after_harmless_stale_digest_in_same_epoch_is_reported(wor
     )
     descendants = [{"pid": 2001, "cmd": "uvicorn app", "cwd": world.cwd, "age_s": 400.0}]
     la._escalate_drain_failure_to_nr1("w1:p1", "#1 Bau", descendants, "descendants_survived_sigkill", world.cwd, **drain_args)
-    assert len(sent) == 2
-    assert "[drain_failed/descendants_survived_sigkill]" in sent[1][1]
-    assert "uvicorn app" in sent[1][1]
+    assert len(sent) == 1
+    assert "[drain_failed/descendants_survived_sigkill]" in sent[0][1]
+    assert "uvicorn app" in sent[0][1]
 
     # 3. Identischer Drain-Fehler erneut -> dedupliziert, kein weiterer Brief
     la._escalate_drain_failure_to_nr1("w1:p1", "#1 Bau", descendants, "descendants_survived_sigkill", world.cwd, **drain_args)
-    assert len(sent) == 2
+    assert len(sent) == 1
 
     # 4. Dieselbe Pane wird später urgent (quota) blockiert: neuer Eintrag, wird gemeldet
     la._flush_blocked_escalation_digest(state, [_stale_blocked_item(world, severity="urgent")], switch_epoch=SWITCH_EPOCH)
-    assert len(sent) == 3
-    assert "[urgent/quota_reached]" in sent[2][1]
+    assert len(sent) == 2
+    assert "[urgent/quota_reached]" in sent[1][1]
 
     # 5. Identische urgent-Meldung nochmal -> still
     la._flush_blocked_escalation_digest(state, [_stale_blocked_item(world, severity="urgent")], switch_epoch=SWITCH_EPOCH)
-    assert len(sent) == 3
+    assert len(sent) == 2
 
 
 def test_failed_drain_failure_digest_is_retried_on_next_run_and_marked_only_after_success(world, monkeypatch):
@@ -629,7 +634,7 @@ def test_truncated_digest_keeps_omitted_items_in_outbox_and_delivers_next_run(wo
     state = la._empty_blocked_stale_state()
     for idx in range(1, 6):
         pid = f"w1:p{idx}"
-        item = _stale_blocked_item(world, pane_id=pid, pid=4100 + idx)
+        item = _stale_blocked_item(world, pane_id=pid, pid=4100 + idx, severity="urgent")
         item["blockers"] = list(long_blockers)
         items.append(item)
         state["blocked"][pid] = {
@@ -637,6 +642,7 @@ def test_truncated_digest_keeps_omitted_items_in_outbox_and_delivers_next_run(wo
             "agy_pid": 4100 + idx,
             "switch_epoch": SWITCH_EPOCH,
             "escalated_at": None,
+            "severity": "urgent",
         }
     # Einer der späteren Einträge war bereits in nr1_outbox -> darf durch den gekürzten Versand nicht gelöscht werden.
     la._nr1_outbox_enqueue(state, [items[4]], switch_epoch=SWITCH_EPOCH, now=time.time())
@@ -805,7 +811,7 @@ def test_overlapping_phase3_runs_with_nr1_outbox_and_no_stale_panes_send_once_wi
     import threading
 
     pre_state = la._empty_blocked_stale_state()
-    item = _stale_blocked_item(world, pane_id="w1:p1", pid=4101)
+    item = _stale_blocked_item(world, pane_id="w1:p1", pid=4101, severity="urgent")
     la._nr1_outbox_enqueue(pre_state, [item], switch_epoch=SWITCH_EPOCH, now=time.time())
     pre_state["pending_handover"]["w9:p9"] = {
         "status": "bounce_failed",
@@ -944,7 +950,7 @@ def test_old_epoch_retry_does_not_suppress_new_working_pane_escalation(world, mo
 
     # Alter unzugestellter Retry aus Epoche 123 mit alter PID 99 in nr1_outbox
     pre_state = la._empty_blocked_stale_state()
-    old_item = _stale_blocked_item(world, pane_id=pid, pid=99, severity="stale")
+    old_item = _stale_blocked_item(world, pane_id=pid, pid=99, severity="urgent")
     la._nr1_outbox_enqueue(pre_state, [old_item], switch_epoch=old_epoch, now=now_val - 500.0)
     la._save_blocked_stale_state(pre_state)
 
@@ -984,11 +990,12 @@ def test_old_epoch_retry_does_not_suppress_new_working_pane_escalation(world, mo
         herdr=herdr,
     )
 
-    assert len(sent) == 2
+    assert len(sent) == 1
     assert f"Epoche {int(old_epoch)}" in sent[0][1]
     assert "PID 99" in sent[0][1]
-    assert f"Epoche {int(new_epoch)}" in sent[1][1]
-    assert "PID 100" in sent[1][1]
+    entry = la._load_blocked_stale_state()["blocked"][pid]
+    assert entry["agy_pid"] == 100
+    assert entry["escalated_at"] == now_val
 
 
 def test_stale_retry_flush_does_not_suppress_severity_change_to_urgent_on_same_pane(world, monkeypatch):
@@ -1021,8 +1028,7 @@ def test_stale_retry_flush_does_not_suppress_severity_change_to_urgent_on_same_p
     # Ein älterer stale-Eintrag derselben Pane/Epoche/PID wird erfolgreich geflusht (z. B. aus Outbox/Retry).
     stale_item = _stale_blocked_item(world, pane_id=pid, pid=100, severity="stale")
     la._flush_blocked_escalation_digest(state, [stale_item], switch_epoch=SWITCH_EPOCH)
-    assert len(sent) == 1
-    assert "[stale/switch_epoch]" in sent[0][1]
+    assert sent == []
     # Der urgent-Eintrag in blocked darf dadurch NICHT als eskaliert markiert sein.
     assert state["blocked"][pid]["escalated_at"] is None
 
@@ -1044,6 +1050,6 @@ def test_stale_retry_flush_does_not_suppress_severity_change_to_urgent_on_same_p
     )
     assert len(pending_urgent) == 1
     la._flush_blocked_escalation_digest(state, pending_urgent, switch_epoch=SWITCH_EPOCH)
-    assert len(sent) == 2
-    assert "[urgent/quota_reached]" in sent[1][1]
+    assert len(sent) == 1
+    assert "[urgent/quota_reached]" in sent[0][1]
     assert state["blocked"][pid]["escalated_at"] == now_val
