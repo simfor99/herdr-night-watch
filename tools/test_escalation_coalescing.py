@@ -17,7 +17,7 @@ if str(TOOLS_DIR) not in sys.path:
 
 import llm_account as la  # noqa: E402
 from test_bounce_stale import BTIME, add_agy, world  # noqa: E402,F401
-from test_llm_account import env  # noqa: E402,F401
+from test_llm_account import env, write_account  # noqa: E402,F401
 
 AD = la.ADAPTERS["agy"]
 SWITCH_EPOCH = float(BTIME + 500)
@@ -736,10 +736,60 @@ def test_flush_pending_handovers_persists_deferred_drain_failure_before_crash(wo
 
 def test_attempt_drain_bounce_persists_failure_alarm_in_outbox_before_crash(world, monkeypatch):
     """R1-05 (_attempt_drain_bounce): Nach bounce_failed + Prozessabbruch vor Sammelversand bleibt Alarm erhalten."""
+    import os
+
     pid = "w1:p1"
     add_agy(world.proc, 4501, pid, conv=None, start_epoch=BTIME + 10, cwd=world.cwd)
-    herdr = _BatchHerdr({f"t-{pid}": "#1 Drain"}, {pid: QUOTA_SCREEN})
-    descendant = {"pid": 5501, "cmd": "pytest", "cwd": world.cwd, "age_s": 300.0}
+    write_account(world.env.live, "acc2@example.com")
+    (world.env.state / "accounts.json").write_text(json.dumps({
+        "version": 1,
+        "providers": {
+            "agy": {
+                "active_account": "acc2",
+                "switch_epoch": SWITCH_EPOCH,
+                "slots": [{"id": "acc2", "label": "acc2", "email": "acc2@example.com", "state": "active"}],
+            }
+        },
+    }), encoding="utf-8")
+    (world.env.state / "quotas.json").write_text(json.dumps({
+        "updated_epoch": time.time(),
+        "providers": {
+            "agy": {
+                "active_account": "acc2",
+                "switch_epoch": SWITCH_EPOCH,
+                "accounts": [
+                    {
+                        "id": "acc2",
+                        "state": "active",
+                        "auth_state": "ok",
+                        "lanes": {"gemini": {"weekly_pct": 80, "five_hour_pct": 90}},
+                    }
+                ],
+            }
+        },
+    }), encoding="utf-8")
+    fd_dir = world.proc / "5501" / "fd"
+    fd_dir.mkdir(parents=True)
+    os.symlink("socket:[77001]", fd_dir / "3")
+    net_dir = world.proc / "net"
+    net_dir.mkdir(parents=True, exist_ok=True)
+    (net_dir / "tcp").write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 77001 1 0 0 0 0 0\n",
+        encoding="utf-8",
+    )
+    drain_screen = "─" * 40 + "\n>\n" + "─" * 40 + "\nIndividual quota reached. Please upgrade.\n? for shortcuts\n"
+    herdr = _BatchHerdr({f"t-{pid}": "#1 Drain"}, {pid: drain_screen})
+    descendant = {
+        "pid": 5501,
+        "name": "uvicorn",
+        "cmd": "uvicorn app:app",
+        "argv": ["uvicorn", "app:app"],
+        "start_ticks": 100,
+        "cpu_s": 0.1,
+        "cwd": world.cwd,
+        "age_s": 300.0,
+    }
 
     monkeypatch.setattr(
         la,
@@ -754,6 +804,8 @@ def test_attempt_drain_bounce_persists_failure_alarm_in_outbox_before_crash(worl
             "live_blockers": [],
             "active_descendants": [descendant],
             "pane_status": "idle",
+            "composer_draft": False,
+            "statusline_active_turn": False,
             "cwd": world.cwd,
             "role_profile": "bauer",
             "large_db_warning": False,
