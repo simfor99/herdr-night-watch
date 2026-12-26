@@ -18,6 +18,7 @@ import contextlib
 import copy
 import fcntl
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -33,6 +34,21 @@ import time
 import unicodedata
 from pathlib import Path
 from typing import Any, Iterator
+
+def _load_daemon_policy() -> Any | None:
+    """Lädt `llm_account_daemon_policy` lazy neben `llm_account.py`; gibt bei Fehlern fail-closed `None` zurück."""
+    if __package__:
+        try:
+            return importlib.import_module(f"{__package__}.llm_account_daemon_policy")
+        except (ImportError, OSError):
+            pass
+    try:
+        tools_dir = str(Path(__file__).resolve().parent)
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        return importlib.import_module("llm_account_daemon_policy")
+    except (ImportError, OSError):
+        return None
 
 ACTIVE = "active"
 RETIRED = "retired"
@@ -3120,6 +3136,7 @@ def guard_blockers(
     reason: str,
     allow_focused: bool,
     source: str | None,
+    allow_daemon_bounce: bool = False,
 ) -> tuple[list[str], dict[str, Any]]:
     """Gemeinsame Vorbedingungen für Dry-Run, --yes und Frischprüfung vor /exit (ohne Namens-Unantastbarkeit)."""
     blockers: list[str] = []
@@ -3136,12 +3153,52 @@ def guard_blockers(
     if reason == "quota_reached" and not quota_reached_evidence(screen):
         blockers.append("quota_reached_nicht_belegt")
     blockers += focus_blockers(pane, allow_focused)
+    if conversation_collision(root, conversation, pid):
+        blockers.append("conversation_uuid_collision")
+    cooldown = anti_loop_cooldown(pane.get("pane_id", ""), switch_epoch)
+    if cooldown > 0:
+        blockers.append("anti_loop_cap_active")
+    tok_blockers = disk_token_blockers(adapter, reason=reason)
+    blockers += tok_blockers
+
     descendants = find_active_descendants(root, pid)
-    if descendants:
+    daemon_policy = _load_daemon_policy()
+    if daemon_policy is not None:
+        desc_classification = daemon_policy.classify_descendants(
+            root,
+            descendants,
+            is_protected_fn=_is_protected_descendant,
+        )
+    else:
+        desc_classification = {
+            "classification": "active_work" if descendants else "none",
+            "is_pure_idle_listener_daemon": False,
+            "total_count": len(descendants),
+            "idle_listener_count": 0,
+            "active_work_count": len(descendants),
+            "items": [],
+            "reasons": ["daemon_policy_unavailable"] if descendants else [],
+        }
+    active_turn = statusline_active_turn(screen)
+    daemon_approved = False
+    if descendants and allow_daemon_bounce and daemon_policy is not None:
+        elig = daemon_policy.evaluate_daemon_bounce_eligibility(
+            reason=reason,
+            pane_status=pane.get("agent_status"),
+            ready_statuses=READY_PANE_STATUSES,
+            composer_draft_state=composer_draft(screen),
+            statusline_active_turn_flag=active_turn,
+            descendants_classification=desc_classification,
+            healthy_target_available=not tok_blockers,
+            allow_daemon_bounce=True,
+            other_blockers=blockers,
+        )
+        daemon_approved = bool(elig["allowed"])
+    if descendants and not daemon_approved:
         blockers.append("active_or_hung_descendant")
     timer_only_idle = False
     if statusline_active(screen):
-        if statusline_active_turn(screen):
+        if active_turn:
             blockers.append("active_statusline")
         elif reason in {"quota_reached", "auth_401"} and not descendants:
             # Auf totem/erschöpftem Konto laufen In-Process-Timer nur weiter gegen HTTP 429/401.
@@ -3149,18 +3206,15 @@ def guard_blockers(
         elif reason == "switch_epoch" and not descendants and is_idle_timer_only_statusline(screen):
             # Reiner Leerlauf-Timer (z. B. AGY schedule) ohne Kindprozesse: darf mit Weckruf neu starten.
             timer_only_idle = True
-        else:
+        elif not daemon_approved:
             blockers.append("active_statusline")
-    if conversation_collision(root, conversation, pid):
-        blockers.append("conversation_uuid_collision")
-    cooldown = anti_loop_cooldown(pane.get("pane_id", ""), switch_epoch)
-    if cooldown > 0:
-        blockers.append("anti_loop_cap_active")
-    blockers += disk_token_blockers(adapter, reason=reason)
     return blockers, {
         "active_descendants": descendants,
+        "descendant_classification": desc_classification,
+        "daemon_bounce_approved": daemon_approved,
         "cooldown_remaining_s": round(cooldown, 1),
         "timer_only_idle": timer_only_idle,
+        "statusline_active_turn": active_turn,
     }
 
 
@@ -3252,6 +3306,7 @@ def plan_bounce(
     replay_msg_ids: list[str] | None = None,
     allow_default_model: bool = False,
     allow_large_db: bool = False,
+    allow_daemon_bounce: bool = False,
     role_maps: tuple[dict[str, str], dict[str, str], tuple[str, ...]] | None = None,
 ) -> dict[str, Any]:
     if reason not in BOUNCE_REASONS:
@@ -3317,6 +3372,7 @@ def plan_bounce(
     guard, details = guard_blockers(
         adapter, pane, root=root, pid=rec["pid"], conversation=conv if conv_ok else None, label=label,
         screen=screen, switch_epoch=switch_epoch, reason=reason, allow_focused=allow_focused, source=source,
+        allow_daemon_bounce=allow_daemon_bounce,
     )
     blockers += guard
     if (
@@ -3349,9 +3405,13 @@ def plan_bounce(
         "screen_sha256": screen_sha256,
         "allow_default_model": allow_default_model,
         "allow_large_db": allow_large_db,
+        "allow_daemon_bounce": allow_daemon_bounce,
         "replay_msg_ids": replay_ids,
         "focused": pane.get("focused"),
         "active_descendants": details["active_descendants"],
+        "daemon_classification": details["descendant_classification"],
+        "daemon_bounce_approved": bool(details["daemon_bounce_approved"]),
+        "daemon_descendants": details["active_descendants"] if details["daemon_bounce_approved"] else [],
         "cooldown_remaining_s": details["cooldown_remaining_s"],
         "timer_only_bounce": bool(details.get("timer_only_idle")),
         "pane_status": pane.get("agent_status"),
@@ -3369,6 +3429,7 @@ def plan_bounce(
         "hard_limit_bytes": BOUNCE_HARD_MAX_BYTES,
         "large_db_warning": bool(db_bytes > BOUNCE_MAX_BYTES),
         "composer_draft": draft,
+        "statusline_active_turn": bool(details["statusline_active_turn"]),
         "live_blockers": blockers_live,
         "heal_preview": heal_preview(adapter),
         "action": "in_place_resume" if resumable else None,
@@ -3397,13 +3458,26 @@ def execute_bounce(adapter: AgyAdapter, plan: dict[str, Any], herdr: Any, *, pro
     fresh = _fresh_blockers(adapter, plan, herdr, root)
     if fresh:
         raise CliError("Live-Vorbedingung verletzt, fail-closed, kein /exit: " + "; ".join(fresh), 4)
-    # Bedingung 4c: außer beim eindeutigen 401- oder quota_reached-Beleg muss die Pane über zwei Messungen ruhen.
-    if plan["reason"] not in {"auth_401", "quota_reached"}:
+    # Bedingung 4c: außer beim eindeutigen 401- oder quota_reached-Beleg ohne Daemon-Bounce muss die Pane über zwei Messungen ruhen.
+    if plan["reason"] not in {"auth_401", "quota_reached"} or plan.get("daemon_bounce_approved"):
         first = _quiet_snapshot(herdr, pane_id, root, plan["pid"])
         if quiet_recheck_s > 0:
             time.sleep(quiet_recheck_s)
         second = _quiet_snapshot(herdr, pane_id, root, plan["pid"])
-        if first != second or first[1] or second[1]:
+        if plan.get("daemon_bounce_approved"):
+            daemon_policy = _load_daemon_policy()
+            if daemon_policy is None:
+                raise CliError("Daemon-Policy-Modul nicht verfügbar; Daemon-Bounce fail-closed gesperrt.", 4)
+            if first[0] != second[0]:
+                raise CliError("Ruhenachweis nicht bestanden (Pane-Ausgabe geändert), kein /exit.", 4)
+            if second[1]:
+                prev_map = {(int(r["pid"]), r.get("start_ticks")): r for r in first[1]}
+                recheck = daemon_policy.classify_descendants(
+                    root, second[1], prev_by_key=prev_map, is_protected_fn=_is_protected_descendant
+                )
+                if not recheck["is_pure_idle_listener_daemon"]:
+                    raise CliError("Ruhenachweis nicht bestanden (Nachfahren kein reiner idle_listener_daemon).", 4)
+        elif first != second or first[1] or second[1]:
             raise CliError("Ruhenachweis nicht bestanden (Pane-Ausgabe geändert oder Nachfahren aktiv), kein /exit.", 4)
     with switch_lock():
         heal_result = heal_locked(adapter)
@@ -3415,14 +3489,60 @@ def execute_bounce(adapter: AgyAdapter, plan: dict[str, Any], herdr: Any, *, pro
     if late:
         raise CliError("Live-Vorbedingung nach der Ruhephase verletzt, fail-closed, kein /exit: " + "; ".join(late), 4)
 
+    daemon_stopped_snapshot: list[dict[str, Any]] = []
+    if plan.get("daemon_bounce_approved"):
+        daemon_policy = _load_daemon_policy()
+        if daemon_policy is None:
+            raise CliError("Daemon-Policy-Modul nicht verfügbar; Daemon-Bounce fail-closed gesperrt.", 4)
+        live_desc = find_active_descendants(root, plan["pid"])
+        if live_desc:
+            quiescent, q_reason = _check_descendants_quiescent(
+                root, plan["pid"], live_desc, sample_s=quiet_recheck_s if quiet_recheck_s > 0 else 0.0
+            )
+            if not quiescent:
+                raise CliError(f"Daemon-Ruheprüfung vor Stopp fehlgeschlagen: {q_reason}", 4)
+            live_after = find_active_descendants(root, plan["pid"])
+            prev_map = {(int(r["pid"]), r.get("start_ticks")): r for r in live_desc}
+            daemon_cls = daemon_policy.classify_descendants(
+                root, live_after, prev_by_key=prev_map if live_after else None, is_protected_fn=_is_protected_descendant
+            )
+            if live_after and not daemon_cls["is_pure_idle_listener_daemon"]:
+                raise CliError("Nachfahren vor Daemon-Stopp nicht mehr rein idle_listener_daemon.", 4)
+            cleared, daemon_stopped_snapshot = _terminate_descendants_safely(
+                root, plan["pid"], verified_descendants=live_after or live_desc
+            )
+            if not cleared:
+                raise CliError("Daemon-Nachfahren konnten nicht sicher beendet werden; kein /exit.", 4)
+            settled, settle_reason = _wait_statusline_settle_after_kill(herdr, pane_id)
+            if not settled:
+                raise CliError(f"Statuszeile nach Daemon-Stopp nicht beruhigt ({settle_reason}); kein /exit.", 4)
+            if find_active_descendants(root, plan["pid"]):
+                raise CliError("Nach Daemon-Stopp leben noch Nachfahren; fail-closed, kein /exit.", 4)
+            post_kill_fresh = _fresh_blockers(adapter, plan, herdr, root)
+            if post_kill_fresh:
+                raise CliError(
+                    "Live-Vorbedingung nach Daemon-Stopp verletzt, fail-closed, kein /exit: "
+                    + "; ".join(post_kill_fresh),
+                    4,
+                )
+
     # Versuch vor /exit persistieren, damit auch ein gescheiterter Versuch den Anti-Loop-Cap auslöst.
     # record_bounce_attempt prüft den Cooldown unter demselben Lock und lehnt einen zweiten Versuch ab.
     record_bounce_attempt(pane_id, plan["switch_epoch"])
     result = _bounce_steps(herdr, root, plan, heal_result, exit_timeout_s, start_timeout_s, shell_timeout_s, poll_s)
     result.update({"wakeup_sent": False, "wakeup_status": "not_attempted", "reason": plan["reason"],
                    "source": plan["source"], "unread_count": briefkasten_unread(pane_id)})
+    if daemon_stopped_snapshot:
+        result["drained_processes"] = len(daemon_stopped_snapshot)
     if result["status"] == "ok":
         if resume_prompt:
+            if daemon_stopped_snapshot and wakeup_text is None:
+                wakeup_text = (
+                    "Kontowechsel abgeschlossen. "
+                    "Folgende Hintergrundprozesse wurden dafür sauber beendet: "
+                    f"{_format_descendant_summary(daemon_stopped_snapshot)}. "
+                    "Bitte starte sie neu, falls sie noch gebraucht werden."
+                )
             timer_msg = (
                 WAKEUP_TIMER_TEXT
                 if plan.get("timer_only_bounce") and plan["reason"] == "switch_epoch"
@@ -3469,6 +3589,7 @@ def _fresh_blockers(adapter: AgyAdapter, plan: dict[str, Any], herdr: Any, root:
         adapter, pane, root=root, pid=plan["pid"], conversation=plan["conversation_id"], label=fresh_label,
         screen=screen, switch_epoch=plan["switch_epoch"], reason=plan["reason"],
         allow_focused=plan["allow_focused"], source=plan["source"],
+        allow_daemon_bounce=bool(plan.get("allow_daemon_bounce", False)),
     )
     blockers += guard
     expected_sha = plan.get("expected_focused_screen_sha256")
@@ -5239,6 +5360,27 @@ def _wait_statusline_settle_after_kill(
         time.sleep(min(poll_s, max(0.01, deadline - time.time())))
 
 
+def _pre_kill_drain_blocker(herdr_cli: Any, pane_id: str, *, allow_focused: bool = False) -> str | None:
+    """Frische Vor-Kill-Prüfung unmittelbar vor dem Beenden reiner Idle-Daemons (fail-closed)."""
+    try:
+        fresh_pane = next((p for p in herdr_cli.pane_list() if p.get("pane_id") == pane_id), None)
+        if fresh_pane is None:
+            return "pre_kill_pane_missing"
+        fresh_screen = herdr_cli.screen_text(pane_id)
+    except CliError as exc:
+        return f"pre_kill_probe_failed:{exc}"
+    if fresh_pane.get("agent_status") not in READY_PANE_STATUSES:
+        return f"pre_kill_pane_not_ready:{fresh_pane.get('agent_status')!r}"
+    if composer_draft(fresh_screen) is not False:
+        return "pre_kill_composer_draft_or_unknown"
+    if statusline_active_turn(fresh_screen):
+        return "pre_kill_active_turn"
+    fresh_focus = focus_blockers(fresh_pane, allow_focused)
+    if fresh_focus:
+        return "pre_kill_" + ",".join(fresh_focus)
+    return None
+
+
 def _attempt_drain_bounce(
     adapter: AgyAdapter,
     *,
@@ -5257,6 +5399,7 @@ def _attempt_drain_bounce(
     reg_block: dict[str, Any],
     quotas_snap: dict[str, Any] | None,
     pending_escalations: list[dict[str, Any]] | None = None,
+    require_pure_daemon: bool = False,
 ) -> tuple[str, dict[str, Any] | None]:
     """Deterministischer 4-Schritte-Drain-Bounce für ruhige, unfokussierte Panes mit Kindprozessen.
 
@@ -5273,6 +5416,23 @@ def _attempt_drain_bounce(
     quiescent, q_reason = _check_descendants_quiescent(proc, agy_pid, descendants)
     if not quiescent:
         return "not_eligible", q_reason
+    if require_pure_daemon:
+        daemon_policy = _load_daemon_policy()
+        if daemon_policy is None:
+            return "not_eligible", "daemon_policy_unavailable"
+        after_desc = find_active_descendants(proc, agy_pid)
+        if after_desc:
+            prev_map = {(int(r["pid"]), r.get("start_ticks")): r for r in descendants}
+            daemon_cls = daemon_policy.classify_descendants(
+                proc, after_desc, prev_by_key=prev_map, is_protected_fn=_is_protected_descendant
+            )
+        else:
+            daemon_cls = daemon_policy.classify_descendants(
+                proc, descendants, is_protected_fn=_is_protected_descendant
+            )
+        if not daemon_cls["is_pure_idle_listener_daemon"]:
+            reasons = ",".join(daemon_cls.get("reasons") or ["active_work"])
+            return "not_eligible", f"not_pure_idle_listener_daemon:{reasons}"
 
     active_slot = str(reg_block.get("active_account") or "das aktive Konto")
     now = time.time()
@@ -5341,6 +5501,15 @@ def _attempt_drain_bounce(
     )
     if remaining_s_fn() < min_execute_budget_s + 10.0:
         return "budget_stop", None
+
+    if require_pure_daemon:
+        pre_kill_reason = _pre_kill_drain_blocker(
+            herdr_cli,
+            pane_id,
+            allow_focused=bool(plan.get("allow_focused", False)),
+        )
+        if pre_kill_reason is not None:
+            return "not_eligible", pre_kill_reason
 
     snapshot_items = [
         {
@@ -5516,6 +5685,7 @@ def _run_autoswitch_phase3_bounces(
     max_bounces: int,
     quiet_recheck: float,
     herdr: Any = None,
+    healthy_target_available: bool | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if no_bounce:
         return [], {
@@ -5658,12 +5828,48 @@ def _run_autoswitch_phase3_bounces(
         blocked_dirty = False
         reg_block_p3: dict[str, Any] = {}
         quotas_snap_p3: dict[str, Any] | None = None
+        eff_healthy_target = False
         if track_blocked:
             try:
                 reg_block_p3 = copy.deepcopy(provider_block(load_registry(), adapter))
             except Exception:
                 reg_block_p3 = {}
             quotas_snap_p3 = _read_quotas_snapshot_safe()
+            if healthy_target_available is False:
+                eff_healthy_target = False
+            elif healthy_target_available is True:
+                eff_healthy_target = True
+            else:
+                try:
+                    q_accounts = (
+                        ((quotas_snap_p3 or {}).get("providers") or {}).get(adapter.name) or {}
+                    ).get("accounts") or []
+                    quarantined_p3 = _active_reactive_quarantined_slots(
+                        q_accounts if isinstance(q_accounts, list) else [],
+                        adapter.primary_lane,
+                    )
+                    floors_p3 = _load_dispatcher_lane_floors(adapter.name, adapter.lanes)
+                    p_floor = float(floors_p3.get(adapter.primary_lane, 0.0) or 0.0)
+                    if not math.isfinite(p_floor) or p_floor < 0.0:
+                        p_floor = 0.0
+                    primary_thresh = max(float(DRAIN_ZERO_THRESHOLD_PCT), p_floor)
+                    tok_ok = not disk_token_blockers(adapter, reason="quota_reached")
+                    daemon_policy = _load_daemon_policy()
+                    if daemon_policy is None:
+                        eff_healthy_target = False
+                    else:
+                        eff_healthy_target, _h_reason = daemon_policy.has_healthy_target_account(
+                            reg_block_p3,
+                            quotas_snap_p3,
+                            provider_name=adapter.name,
+                            primary_lane=adapter.primary_lane,
+                            primary_switch_threshold=primary_thresh,
+                            quarantined_slots=quarantined_p3,
+                            quota_max_age_s=QUOTA_MAX_AGE_S,
+                            disk_token_healthy=tok_ok,
+                        )
+                except Exception:
+                    eff_healthy_target = False
         stale_pane_pids = {
             (str(s["pane_id"]), int(s["pid"]))
             for s in sorted_panes
@@ -5789,12 +5995,42 @@ def _run_autoswitch_phase3_bounces(
                 continue
             if plan["recommended_action"] != "in_place_resume":
                 blockers_set = set(plan["blockers"])
+                fresh_active_turn = plan.get("statusline_active_turn") is not False
+                ignored_blockers = {"active_or_hung_descendant"}
+                if not fresh_active_turn:
+                    ignored_blockers.add("active_statusline")
+                other_blockers = sorted(blockers_set - ignored_blockers)
+                daemon_policy = _load_daemon_policy()
+                if daemon_policy is None:
+                    elig = {
+                        "allowed": False,
+                        "blocking_reasons": ["daemon_policy_unavailable"],
+                    }
+                else:
+                    desc_cls = plan.get("daemon_classification")
+                    if not isinstance(desc_cls, dict):
+                        desc_cls = daemon_policy.classify_descendants(
+                            proc,
+                            plan.get("active_descendants") or [],
+                            is_protected_fn=_is_protected_descendant,
+                        )
+                    draft_state = plan["composer_draft"] if "composer_draft" in plan else composer_draft(screen)
+                    elig = daemon_policy.evaluate_daemon_bounce_eligibility(
+                        reason=detected_reason,
+                        pane_status=plan.get("pane_status"),
+                        ready_statuses=READY_PANE_STATUSES,
+                        composer_draft_state=draft_state,
+                        statusline_active_turn_flag=fresh_active_turn,
+                        descendants_classification=desc_cls,
+                        healthy_target_available=eff_healthy_target,
+                        allow_daemon_bounce=False,
+                        other_blockers=other_blockers,
+                    )
                 drain_eligible_blockers = (
                     track_blocked
                     and not focused_settling
                     and "active_or_hung_descendant" in blockers_set
-                    and blockers_set.issubset({"active_or_hung_descendant", "active_statusline"})
-                    and not statusline_active_turn(screen)
+                    and bool(elig["allowed"])
                 )
                 extra_detail: str | None = None
                 if drain_eligible_blockers:
@@ -5815,6 +6051,7 @@ def _run_autoswitch_phase3_bounces(
                         reg_block=reg_block_p3,
                         quotas_snap=quotas_snap_p3,
                         pending_escalations=pending_escalations,
+                        require_pure_daemon=True,
                     )
                     if outcome == "budget_stop":
                         stopped_reason = "wallclock_budget_reached"
@@ -5828,6 +6065,8 @@ def _run_autoswitch_phase3_bounces(
                         continue
                     if outcome == "not_eligible" and isinstance(payload, str):
                         extra_detail = payload
+                elif track_blocked and not focused_settling and "active_or_hung_descendant" in blockers_set:
+                    extra_detail = ",".join(elig.get("blocking_reasons") or []) or None
                 if track_blocked and not focused_settling:
                     blocked_dirty = _record_and_maybe_escalate_blocked_pane(
                         blocked_state,
@@ -6470,6 +6709,14 @@ def cmd_auto_switch(
             "stopped_reason": None,
         }
     else:
+        phase3_healthy_target = (
+            False
+            if (
+                decision in {"all_slots_exhausted", "no_better_slot", "skipped_registry_changed"}
+                or quota_sync_error is not None
+            )
+            else None
+        )
         bounces, bounce_summary = _run_autoswitch_phase3_bounces(
             adapter,
             current_switch_epoch=current_switch_epoch,
@@ -6478,6 +6725,7 @@ def cmd_auto_switch(
             max_bounces=max_bounces,
             quiet_recheck=quiet_recheck,
             herdr=herdr,
+            healthy_target_available=phase3_healthy_target,
         )
 
     if decision == "switched" and not dry_run and t_switch_start is not None and started_at_utc is not None:
@@ -6705,6 +6953,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-focused", action="store_true", help="nur ausdrücklich benannte fokussierte Pane")
     p.add_argument("--allow-default-model", action="store_true", help="Restart ohne --model erlauben, wenn im Prozess keins gesetzt war")
     p.add_argument("--allow-large-db", action="store_true", help="Große Konversations-DB über 150 MiB (bis 1 GiB) mit Warnung bouncen")
+    p.add_argument("--allow-daemon-bounce", action="store_true", help="Erlaubt Bounce bei reinen idle_listener_daemon-Nachfahren (auch bei switch_epoch)")
     p.add_argument("--replay-msg-id", action="append", default=[], dest="replay_msg_ids",
                    help="abgebrochene Briefkasten-Nachricht im Weckruf nennen (wiederholbar)")
     return parser
@@ -6775,6 +7024,7 @@ def cmd_bounce_stale(adapter: AgyAdapter, args: argparse.Namespace, herdr: Any =
         replay_msg_ids=getattr(args, "replay_msg_ids", None),
         allow_default_model=getattr(args, "allow_default_model", False),
         allow_large_db=getattr(args, "allow_large_db", False),
+        allow_daemon_bounce=getattr(args, "allow_daemon_bounce", False),
     )
     if args.dry_run:
         plan["dry_run"] = True
