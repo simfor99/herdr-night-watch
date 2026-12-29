@@ -17,13 +17,11 @@ const LIVE_STATUS_QUOTA_OPEN_VALUE: &str = "LiveStatusQuotaOpen";
 const LIVE_STATUS_QUOTA_DOCKED_VALUE: &str = "LiveStatusQuotaDocked";
 const LIVE_STATUS_QUOTA_POS_X_VALUE: &str = "LiveStatusQuotaPositionX";
 const LIVE_STATUS_QUOTA_POS_Y_VALUE: &str = "LiveStatusQuotaPositionY";
-const LIVE_STATUS_QUOTA_SHOW_GLM_VALUE: &str = "LiveStatusQuotaShowGlm";
 const LIVE_STATUS_MINIMIZE_DEPLETED_VALUE: &str = "LiveStatusMinimizeDepleted";
 const LIVE_STATUS_QUOTA_SHOW_AGI_VALUE: &str = "LiveStatusQuotaShowAgi";
 const LIVE_STATUS_QUOTA_SHOW_CODEX_VALUE: &str = "LiveStatusQuotaShowCodex";
 const LIVE_STATUS_QUOTA_SHOW_CLAUDE_VALUE: &str = "LiveStatusQuotaShowClaude";
 const LIVE_STATUS_QUOTA_SHOW_QWEN_VALUE: &str = "LiveStatusQuotaShowQwen";
-const LIVE_STATUS_QUOTA_COLOR_GLM_VALUE: &str = "LiveStatusQuotaColorGlm";
 const LIVE_STATUS_QUOTA_COLOR_AGI_VALUE: &str = "LiveStatusQuotaColorAgi";
 const LIVE_STATUS_QUOTA_COLOR_CODEX_VALUE: &str = "LiveStatusQuotaColorCodex";
 const LIVE_STATUS_QUOTA_COLOR_CLAUDE_VALUE: &str = "LiveStatusQuotaColorClaude";
@@ -192,7 +190,6 @@ fn write_bool_setting(value_name: &str, value: bool) -> anyhow::Result<()> {
 
 fn provider_id_token(provider: crate::quota::ProviderId) -> &'static str {
     match provider {
-        crate::quota::ProviderId::Glm => "Glm",
         crate::quota::ProviderId::Agy => "Agi",
         crate::quota::ProviderId::Codex => "Codex",
         crate::quota::ProviderId::Claude => "Claude",
@@ -202,7 +199,6 @@ fn provider_id_token(provider: crate::quota::ProviderId) -> &'static str {
 
 fn provider_id_from_token(token: &str) -> Option<crate::quota::ProviderId> {
     match token.trim() {
-        "Glm" => Some(crate::quota::ProviderId::Glm),
         "Agi" => Some(crate::quota::ProviderId::Agy),
         "Codex" => Some(crate::quota::ProviderId::Codex),
         "Claude" => Some(crate::quota::ProviderId::Claude),
@@ -213,7 +209,6 @@ fn provider_id_from_token(token: &str) -> Option<crate::quota::ProviderId> {
 
 pub fn default_quota_order() -> Vec<crate::quota::ProviderId> {
     vec![
-        crate::quota::ProviderId::Glm,
         crate::quota::ProviderId::Agy,
         crate::quota::ProviderId::Codex,
         crate::quota::ProviderId::Claude,
@@ -228,9 +223,10 @@ pub fn live_status_quota_order() -> Vec<crate::quota::ProviderId> {
         .open_subkey(KEY)
         .and_then(|key| key.get_value::<String, _>(LIVE_STATUS_QUOTA_ORDER_VALUE))
         .ok();
-    let Some(stored) = stored else {
-        return default_quota_order();
-    };
+    quota_order_from_setting(stored.as_deref().unwrap_or_default())
+}
+
+fn quota_order_from_setting(stored: &str) -> Vec<crate::quota::ProviderId> {
     let mut order: Vec<crate::quota::ProviderId> = stored
         .split(',')
         .filter_map(provider_id_from_token)
@@ -389,20 +385,12 @@ pub fn set_live_status_quota_position(position: [f32; 2]) -> anyhow::Result<()> 
     Ok(())
 }
 
-pub fn live_status_quota_show_glm() -> bool {
-    read_bool_setting(LIVE_STATUS_QUOTA_SHOW_GLM_VALUE, true)
-}
-
 pub fn live_status_minimize_depleted() -> bool {
     read_bool_setting(LIVE_STATUS_MINIMIZE_DEPLETED_VALUE, true)
 }
 
 pub fn set_live_status_minimize_depleted(minimize: bool) -> anyhow::Result<()> {
     write_bool_setting(LIVE_STATUS_MINIMIZE_DEPLETED_VALUE, minimize)
-}
-
-pub fn set_live_status_quota_show_glm(show: bool) -> anyhow::Result<()> {
-    write_bool_setting(LIVE_STATUS_QUOTA_SHOW_GLM_VALUE, show)
 }
 
 pub fn live_status_quota_show_agi() -> bool {
@@ -453,14 +441,6 @@ fn write_u32_setting(value_name: &str, value: u32) -> anyhow::Result<()> {
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY)?;
     key.set_value(value_name, &value)?;
     Ok(())
-}
-
-pub fn live_status_quota_color_glm() -> u8 {
-    read_u32_setting(LIVE_STATUS_QUOTA_COLOR_GLM_VALUE, 6).min(9) as u8
-}
-
-pub fn set_live_status_quota_color_glm(idx: u8) -> anyhow::Result<()> {
-    write_u32_setting(LIVE_STATUS_QUOTA_COLOR_GLM_VALUE, idx.min(9) as u32)
 }
 
 pub fn live_status_quota_color_agi() -> u8 {
@@ -557,6 +537,17 @@ mod tests {
     }
 
     #[test]
+    fn saved_quota_order_ignores_retired_glm_and_keeps_other_priorities() {
+        use crate::quota::ProviderId::{Agy, Claude, Codex, Qwen};
+
+        assert_eq!(
+            quota_order_from_setting("Codex, Glm, Agi, Qwen"),
+            [Codex, Agy, Qwen, Claude]
+        );
+        assert_eq!(quota_order_from_setting("Glm"), [Agy, Codex, Claude, Qwen]);
+    }
+
+    #[test]
     fn repaint_interval_accepts_only_the_offered_choices() {
         assert_eq!(clamp_repaint_interval_ms(None), DEFAULT_REPAINT_INTERVAL_MS);
         assert_eq!(
@@ -575,7 +566,6 @@ mod tests {
     #[test]
     fn quota_provider_visibility_constants_are_distinct() {
         let keys = [
-            LIVE_STATUS_QUOTA_SHOW_GLM_VALUE,
             LIVE_STATUS_QUOTA_SHOW_AGI_VALUE,
             LIVE_STATUS_QUOTA_SHOW_CODEX_VALUE,
             LIVE_STATUS_QUOTA_SHOW_CLAUDE_VALUE,
@@ -593,7 +583,6 @@ mod tests {
     #[test]
     fn quota_provider_color_constants_are_distinct() {
         let keys = [
-            LIVE_STATUS_QUOTA_COLOR_GLM_VALUE,
             LIVE_STATUS_QUOTA_COLOR_AGI_VALUE,
             LIVE_STATUS_QUOTA_COLOR_CODEX_VALUE,
             LIVE_STATUS_QUOTA_COLOR_CLAUDE_VALUE,
