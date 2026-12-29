@@ -103,7 +103,6 @@ pub(crate) fn prune_expanded_replaced(
 /// Stable per-provider slot for egui widget ids (ProviderId is not Hash).
 pub(crate) fn provider_slot(provider: ProviderId) -> u8 {
     match provider {
-        ProviderId::Glm => 0,
         ProviderId::Agy => 1,
         ProviderId::Codex => 2,
         ProviderId::Claude => 3,
@@ -283,20 +282,20 @@ mod tests {
     use super::*;
 
     fn order() -> Vec<ProviderId> {
-        vec![ProviderId::Claude, ProviderId::Glm, ProviderId::Agy, ProviderId::Codex]
+        vec![ProviderId::Claude, ProviderId::Qwen, ProviderId::Agy, ProviderId::Codex]
     }
 
     #[test]
     fn apply_quota_order_sorts_by_persisted_order_and_appends_unknown() {
-        let glm = ProviderQuota::new(ProviderId::Glm, "GLM", "Z.ai", None, None, Some(90), Some("01.10.".into()));
+        let qwen = ProviderQuota::new(ProviderId::Qwen, "Qwen", "Alibaba", None, None, Some(90), Some("01.10.".into()));
         let agy = ProviderQuota::new(ProviderId::Agy, "AGY", "Google", Some(73), Some("19:45".into()), Some(85), Some("137h".into()));
         let codex = ProviderQuota::new(ProviderId::Codex, "Codex", "OpenAI", Some(20), Some("22:00".into()), Some(58), Some("30.10.".into()));
-        let mut providers = vec![glm, agy, codex];
+        let mut providers = vec![qwen, agy, codex];
 
-        apply_quota_order(&mut providers, &[ProviderId::Codex, ProviderId::Glm]);
+        apply_quota_order(&mut providers, &[ProviderId::Codex, ProviderId::Qwen]);
         assert_eq!(
             providers.iter().map(|quota| quota.id).collect::<Vec<_>>(),
-            vec![ProviderId::Codex, ProviderId::Glm, ProviderId::Agy]
+            vec![ProviderId::Codex, ProviderId::Qwen, ProviderId::Agy]
         );
     }
 
@@ -328,18 +327,18 @@ mod tests {
         privat.account_label = Some("privat".into());
         privat.is_active_account = true;
 
-        let glm = ProviderQuota::new(
-            ProviderId::Glm,
-            "GLM",
-            "Z.ai",
+        let qwen = ProviderQuota::new(
+            ProviderId::Qwen,
+            "Qwen",
+            "Alibaba",
             Some(54),
             Some("16:32".into()),
             Some(98),
             Some("01.12. (16:34)".into()),
         );
 
-        let mut providers = vec![leipzig, privat, glm];
-        apply_quota_order(&mut providers, &[ProviderId::Agy, ProviderId::Glm]);
+        let mut providers = vec![leipzig, privat, qwen];
+        apply_quota_order(&mut providers, &[ProviderId::Agy, ProviderId::Qwen]);
 
         let labels: Vec<Option<&str>> = providers
             .iter()
@@ -352,43 +351,43 @@ mod tests {
     fn drop_on_own_slot_keeps_the_order_unchanged() {
         let visible_without = vec![ProviderId::Claude, ProviderId::Agy, ProviderId::Codex];
         let mut full = order();
-        // GLM dropped onto its own slot: the marker aims between Claude and Agy.
-        reorder_quota_order(&mut full, ProviderId::Glm, &visible_without, 1);
+        // Qwen dropped onto its own slot: the marker aims between Claude and Agy.
+        reorder_quota_order(&mut full, ProviderId::Qwen, &visible_without, 1);
         assert_eq!(full, order());
     }
 
     #[test]
     fn downward_drop_lands_exactly_at_the_marker() {
-        let visible_without = vec![ProviderId::Glm, ProviderId::Agy, ProviderId::Codex];
+        let visible_without = vec![ProviderId::Qwen, ProviderId::Agy, ProviderId::Codex];
         let mut full = order();
         // Claude dropped between Agy and Codex (in front of Codex).
         reorder_quota_order(&mut full, ProviderId::Claude, &visible_without, 2);
         assert_eq!(
             full,
-            vec![ProviderId::Glm, ProviderId::Agy, ProviderId::Claude, ProviderId::Codex]
+            vec![ProviderId::Qwen, ProviderId::Agy, ProviderId::Claude, ProviderId::Codex]
         );
     }
 
     #[test]
     fn upward_drop_moves_the_provider_before_the_target() {
-        let visible_without = vec![ProviderId::Claude, ProviderId::Glm, ProviderId::Agy];
+        let visible_without = vec![ProviderId::Claude, ProviderId::Qwen, ProviderId::Agy];
         let mut full = order();
-        // Codex dropped in front of GLM.
+        // Codex dropped in front of Qwen.
         reorder_quota_order(&mut full, ProviderId::Codex, &visible_without, 1);
         assert_eq!(
             full,
-            vec![ProviderId::Claude, ProviderId::Codex, ProviderId::Glm, ProviderId::Agy]
+            vec![ProviderId::Claude, ProviderId::Codex, ProviderId::Qwen, ProviderId::Agy]
         );
     }
 
     #[test]
     fn drop_at_the_end_appends_after_the_last_visible_card() {
-        let visible_without = vec![ProviderId::Claude, ProviderId::Glm, ProviderId::Agy];
+        let visible_without = vec![ProviderId::Claude, ProviderId::Qwen, ProviderId::Agy];
         let mut full = order();
         reorder_quota_order(&mut full, ProviderId::Codex, &visible_without, visible_without.len());
         assert_eq!(
             full,
-            vec![ProviderId::Claude, ProviderId::Glm, ProviderId::Agy, ProviderId::Codex]
+            vec![ProviderId::Claude, ProviderId::Qwen, ProviderId::Agy, ProviderId::Codex]
         );
     }
 
@@ -420,9 +419,9 @@ mod tests {
         assert_eq!(minimized_reset(&session_depleted), Some(("16:34", true)));
 
         let healthy = ProviderQuota::new(
-            ProviderId::Glm,
-            "GLM",
-            "Z.ai",
+            ProviderId::Qwen,
+            "Qwen",
+            "Alibaba",
             Some(90),
             Some("16:41".into()),
             Some(85),
@@ -485,36 +484,36 @@ mod tests {
 
     #[test]
     fn drop_between_two_account_cards_snaps_behind_the_whole_group() {
-        let visible_without = vec![ProviderId::Glm, ProviderId::Agy, ProviderId::Agy, ProviderId::Codex];
-        let mut full = vec![ProviderId::Claude, ProviderId::Glm, ProviderId::Agy, ProviderId::Codex];
+        let visible_without = vec![ProviderId::Qwen, ProviderId::Agy, ProviderId::Agy, ProviderId::Codex];
+        let mut full = vec![ProviderId::Claude, ProviderId::Qwen, ProviderId::Agy, ProviderId::Codex];
         // Claude dropped between the two AGY cards.
         reorder_quota_order(&mut full, ProviderId::Claude, &visible_without, 2);
         assert_eq!(
             full,
-            vec![ProviderId::Glm, ProviderId::Agy, ProviderId::Claude, ProviderId::Codex]
+            vec![ProviderId::Qwen, ProviderId::Agy, ProviderId::Claude, ProviderId::Codex]
         );
     }
 
     #[test]
     fn drop_in_front_of_an_account_group_lands_exactly_before_it() {
-        let visible_without = vec![ProviderId::Claude, ProviderId::Glm, ProviderId::Agy, ProviderId::Agy];
-        let mut full = vec![ProviderId::Claude, ProviderId::Glm, ProviderId::Agy, ProviderId::Codex];
+        let visible_without = vec![ProviderId::Claude, ProviderId::Qwen, ProviderId::Agy, ProviderId::Agy];
+        let mut full = vec![ProviderId::Claude, ProviderId::Qwen, ProviderId::Agy, ProviderId::Codex];
         // Codex dropped in front of the first AGY card.
         reorder_quota_order(&mut full, ProviderId::Codex, &visible_without, 2);
         assert_eq!(
             full,
-            vec![ProviderId::Claude, ProviderId::Glm, ProviderId::Codex, ProviderId::Agy]
+            vec![ProviderId::Claude, ProviderId::Qwen, ProviderId::Codex, ProviderId::Agy]
         );
     }
 
     #[test]
     fn drop_past_the_last_account_card_appends_after_the_group() {
-        let visible_without = vec![ProviderId::Claude, ProviderId::Glm, ProviderId::Agy, ProviderId::Agy];
-        let mut full = vec![ProviderId::Codex, ProviderId::Claude, ProviderId::Glm, ProviderId::Agy];
+        let visible_without = vec![ProviderId::Claude, ProviderId::Qwen, ProviderId::Agy, ProviderId::Agy];
+        let mut full = vec![ProviderId::Codex, ProviderId::Claude, ProviderId::Qwen, ProviderId::Agy];
         reorder_quota_order(&mut full, ProviderId::Codex, &visible_without, visible_without.len());
         assert_eq!(
             full,
-            vec![ProviderId::Claude, ProviderId::Glm, ProviderId::Agy, ProviderId::Codex]
+            vec![ProviderId::Claude, ProviderId::Qwen, ProviderId::Agy, ProviderId::Codex]
         );
     }
 
@@ -562,14 +561,13 @@ mod tests {
     #[test]
     fn provider_slots_are_unique() {
         let slots = [
-            provider_slot(ProviderId::Glm),
             provider_slot(ProviderId::Agy),
             provider_slot(ProviderId::Codex),
             provider_slot(ProviderId::Claude),
             provider_slot(ProviderId::Qwen),
         ];
         for (index, slot) in slots.iter().enumerate() {
-            assert_eq!(*slot, index as u8);
+            assert_eq!(*slot, (index + 1) as u8);
         }
     }
 

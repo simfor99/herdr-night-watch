@@ -131,7 +131,7 @@ pub const PROVIDER_PASTEL_PALETTE: [ProviderColorDef; 10] = [
     ProviderColorDef {
         name_de: "Aprikose",
         name_en: "Warm Amber",
-        color: egui::Color32::from_rgb(250, 203, 162), // Hue 28 (GLM / Claude default)
+        color: egui::Color32::from_rgb(250, 203, 162), // Hue 28 (Claude default)
     },
     ProviderColorDef {
         name_de: "Pastellkorall",
@@ -1652,7 +1652,6 @@ struct LiveStatusApp {
     quota_drag_active: bool,
     quota_resize_drag: Option<(egui::Pos2, f32, egui::Vec2)>,
     satellite_configured_hwnd: Option<HWND>,
-    quota_show_glm: bool,
     quota_minimize_depleted: bool,
     quota_show_agi: bool,
     quota_show_codex: bool,
@@ -1661,7 +1660,6 @@ struct LiveStatusApp {
     quota_order: Vec<ProviderId>,
     quota_drag: Option<QuotaCardDrag>,
     quota_expanded_replaced: std::collections::HashSet<String>,
-    quota_color_glm: u8,
     quota_color_agi: u8,
     quota_color_codex: u8,
     quota_color_claude: u8,
@@ -1888,7 +1886,6 @@ impl LiveStatusApp {
             quota_drag_active: false,
             quota_resize_drag: None,
             satellite_configured_hwnd: None,
-            quota_show_glm: window_settings::live_status_quota_show_glm(),
             quota_minimize_depleted: window_settings::live_status_minimize_depleted(),
             quota_show_agi: window_settings::live_status_quota_show_agi(),
             quota_show_codex: window_settings::live_status_quota_show_codex(),
@@ -1897,7 +1894,6 @@ impl LiveStatusApp {
             quota_order: window_settings::live_status_quota_order(),
             quota_drag: None,
             quota_expanded_replaced: std::collections::HashSet::new(),
-            quota_color_glm: window_settings::live_status_quota_color_glm(),
             quota_color_agi: window_settings::live_status_quota_color_agi(),
             quota_color_codex: window_settings::live_status_quota_color_codex(),
             quota_color_claude: window_settings::live_status_quota_color_claude(),
@@ -2047,7 +2043,6 @@ impl LiveStatusApp {
 
     pub fn provider_color_idx(&self, id: ProviderId) -> u8 {
         match id {
-            ProviderId::Glm => self.quota_color_glm,
             ProviderId::Agy => self.quota_color_agi,
             ProviderId::Codex => self.quota_color_codex,
             ProviderId::Claude => self.quota_color_claude,
@@ -2062,10 +2057,6 @@ impl LiveStatusApp {
     pub fn set_provider_color(&mut self, id: ProviderId, color_idx: u8) {
         let idx = color_idx.min(9);
         match id {
-            ProviderId::Glm => {
-                self.quota_color_glm = idx;
-                let _ = window_settings::set_live_status_quota_color_glm(idx);
-            }
             ProviderId::Agy => {
                 self.quota_color_agi = idx;
                 let _ = window_settings::set_live_status_quota_color_agi(idx);
@@ -2500,14 +2491,12 @@ impl eframe::App for LiveStatusApp {
                     self.taskbar_visible = Some(current_taskbar_visibility);
                 }
             }
-            self.quota_show_glm = window_settings::live_status_quota_show_glm();
             self.quota_minimize_depleted = window_settings::live_status_minimize_depleted();
             self.quota_show_agi = window_settings::live_status_quota_show_agi();
             self.quota_show_codex = window_settings::live_status_quota_show_codex();
             self.quota_show_claude = window_settings::live_status_quota_show_claude();
             self.sync_quota_show_qwen(window_settings::live_status_quota_show_qwen());
             self.quota_order = window_settings::live_status_quota_order();
-            self.quota_color_glm = window_settings::live_status_quota_color_glm();
             self.quota_color_agi = window_settings::live_status_quota_color_agi();
             self.quota_color_codex = window_settings::live_status_quota_color_codex();
             self.quota_color_claude = window_settings::live_status_quota_color_claude();
@@ -2881,7 +2870,6 @@ impl eframe::App for LiveStatusApp {
                     &self.quota_snapshot,
                     self.quota_open,
                     self.language,
-                    self.quota_show_glm,
                     self.quota_show_agi,
                     self.quota_show_codex,
                     self.quota_show_claude,
@@ -3035,11 +3023,8 @@ fn provider_card_height(
     }
 }
 
-/// Shared so the startup fallback cannot drift from the real layout.
-/// Historical value: calibrated for exactly four provider rows.
-const SETTINGS_OPEN_DESIGN_HEIGHT: f32 = 350.0;
 /// Fixed chrome above the provider rows (titlebar, tab bar, gap, min-toggle)
-/// plus bottom padding, and one provider row with its gap.
+/// plus bottom padding.
 const SETTINGS_ROWS_BASE_HEIGHT: f32 = 106.0;
 const SETTINGS_ROW_PITCH: f32 = 61.0;
 
@@ -3050,10 +3035,8 @@ fn quota_satellite_design_height(
     expanded_replaced: &std::collections::HashSet<String>,
 ) -> f32 {
     if settings_open {
-        // The ⚡-Limits tab always lists every configured provider, hidden
-        // ones included; a fixed height clipped the fifth row's swatches.
-        let rows = crate::quota::PROVIDER_COUNT.max(4) as f32;
-        return (SETTINGS_ROWS_BASE_HEIGHT + rows * SETTINGS_ROW_PITCH).max(SETTINGS_OPEN_DESIGN_HEIGHT);
+        // The limits tab lists every configured provider, including hidden ones.
+        return SETTINGS_ROWS_BASE_HEIGHT + crate::quota::PROVIDER_COUNT as f32 * SETTINGS_ROW_PITCH;
     }
     if visible_providers.is_empty() {
         return 38.0 + 42.0 + 8.0;
@@ -3090,7 +3073,6 @@ fn apply_live_status_scale(
             .providers
             .iter()
             .filter(|p| match p.id {
-                ProviderId::Glm => app.quota_show_glm,
                 ProviderId::Agy => app.quota_show_agi,
                 ProviderId::Codex => app.quota_show_codex,
                 ProviderId::Claude => app.quota_show_claude,
@@ -3747,21 +3729,6 @@ fn handle_context_menu(app: &mut LiveStatusApp, ui: &mut egui::Ui) {
                     )
                     .color(GRAY),
                 );
-                let mut show_glm = app.quota_show_glm;
-                if ui.checkbox(&mut show_glm, "GLM (Z.ai)").changed() {
-                    app.quota_show_glm = show_glm;
-                    let _ = window_settings::set_live_status_quota_show_glm(show_glm);
-                }
-                if app.quota_show_glm {
-                    ui.horizontal(|ui| {
-                        ui.add_space(18.0);
-                        if let Some(c) = context_menu_swatches(ui, app.quota_color_glm, "ctx_sw_glm", app.language) {
-                            app.set_provider_color(ProviderId::Glm, c);
-                        }
-                    });
-                    ui.add_space(2.0);
-                }
-
                 let mut show_agi = app.quota_show_agi;
                 if ui.checkbox(&mut show_agi, "AGI (Antigravity)").changed() {
                     app.quota_show_agi = show_agi;
@@ -6412,7 +6379,6 @@ fn media_info_row(
     quota_snapshot: &QuotaSnapshot,
     quota_open: bool,
     language: Language,
-    show_glm: bool,
     show_agi: bool,
     show_codex: bool,
     show_claude: bool,
@@ -6467,7 +6433,6 @@ fn media_info_row(
         .iter()
         .filter(|p| {
             let visible = match p.id {
-                ProviderId::Glm => show_glm,
                 ProviderId::Agy => show_agi,
                 ProviderId::Codex => show_codex,
                 ProviderId::Claude => show_claude,
@@ -6854,7 +6819,6 @@ fn render_quota_satellite_window(app: &mut LiveStatusApp, ctx: &egui::Context) {
     let scale = app.scale;
     let quota_width = DESIGN_WIDTH * scale;
 
-    let show_glm = app.quota_show_glm;
     let show_agi = app.quota_show_agi;
     let show_codex = app.quota_show_codex;
     let show_claude = app.quota_show_claude;
@@ -6865,7 +6829,6 @@ fn render_quota_satellite_window(app: &mut LiveStatusApp, ctx: &egui::Context) {
         .providers
         .iter()
         .filter(|p| match p.id {
-            ProviderId::Glm => show_glm,
             ProviderId::Agy => show_agi,
             ProviderId::Codex => show_codex,
             ProviderId::Claude => show_claude,
@@ -7495,7 +7458,6 @@ fn render_quota_satellite_window(app: &mut LiveStatusApp, ctx: &egui::Context) {
 
                                 let providers_top = content_top + 36.0;
                                 let mut providers_to_config = vec![
-                                (ProviderId::Glm, "GLM", "Z.ai", app.quota_show_glm),
                                 (ProviderId::Agy, "AGY", "Google", app.quota_show_agi),
                                 (ProviderId::Codex, "CODEX", "OpenAI", app.quota_show_codex),
                                 (ProviderId::Claude, "CLAUDE", "Anthropic", app.quota_show_claude),
@@ -7627,10 +7589,6 @@ fn render_quota_satellite_window(app: &mut LiveStatusApp, ctx: &egui::Context) {
                                 if top_resp.clicked() {
                                     let new_val = !*is_shown;
                                     match pid {
-                                        ProviderId::Glm => {
-                                            app.quota_show_glm = new_val;
-                                            let _ = window_settings::set_live_status_quota_show_glm(new_val);
-                                        }
                                         ProviderId::Agy => {
                                             app.quota_show_agi = new_val;
                                             let _ = window_settings::set_live_status_quota_show_agi(new_val);
@@ -9012,7 +8970,6 @@ fn draw_provider_card(
     // Full Name
     // The badge already carries the model, so the subtitle is just the company.
     let company = match quota.id {
-        ProviderId::Glm => "Z.ai",
         ProviderId::Agy => "Google",
         ProviderId::Codex => "OpenAI",
         ProviderId::Claude => "Anthropic",
@@ -11912,24 +11869,32 @@ mod tests {
     fn test_quota_satellite_design_height() {
         let empty = std::collections::HashSet::new();
         // Settings tab grows with the configured provider count:
-        // 106 base + 5 rows * 61 (row 56 + gap 5) = 411.
-        assert_eq!(quota_satellite_design_height(&[], true, false, &empty), 411.0);
+        // 106 base + 4 rows * 61 (row 56 + gap 5) = 350.
+        assert_eq!(quota_satellite_design_height(&[], true, false, &empty), 350.0);
         assert_eq!(quota_satellite_design_height(&[], false, false, &empty), 88.0);
-        assert_eq!(quota_satellite_design_height(&[], true, true, &empty), 411.0);
+        assert_eq!(quota_satellite_design_height(&[], true, true, &empty), 350.0);
 
-        let glm = ProviderQuota::new(ProviderId::Glm, "GLM", "Z.ai", None, None, Some(90), Some("01.10.".into()));
-        assert_eq!(provider_card_height(&glm, false, &empty), 68.0);
+        let codex = ProviderQuota::new(
+            ProviderId::Codex,
+            "Codex",
+            "OpenAI",
+            None,
+            None,
+            Some(90),
+            Some("01.10.".into()),
+        );
+        assert_eq!(provider_card_height(&codex, false, &empty), 68.0);
         // A healthy card keeps its full height even with minimizing on.
-        assert_eq!(provider_card_height(&glm, true, &empty), 68.0);
+        assert_eq!(provider_card_height(&codex, true, &empty), 68.0);
         assert_eq!(
-            quota_satellite_design_height(&[glm.clone()], false, false, &empty),
+            quota_satellite_design_height(&[codex.clone()], false, false, &empty),
             38.0 + 68.0 + 8.0
         );
 
         let agy = ProviderQuota::new(ProviderId::Agy, "AGY", "Google", Some(73), Some("19:45".into()), Some(85), Some("137h".into()));
         assert_eq!(provider_card_height(&agy, false, &empty), 104.0);
         assert_eq!(
-            quota_satellite_design_height(&[glm.clone(), agy], false, false, &empty),
+            quota_satellite_design_height(&[codex.clone(), agy], false, false, &empty),
             38.0 + 68.0 + 104.0 + 6.0 + 8.0
         );
 
@@ -11946,7 +11911,7 @@ mod tests {
         assert_eq!(provider_card_height(&claude, false, &empty), 104.0);
         assert_eq!(provider_card_height(&claude, true, &empty), 30.0);
         assert_eq!(
-            quota_satellite_design_height(&[glm, claude], false, true, &empty),
+            quota_satellite_design_height(&[codex, claude], false, true, &empty),
             38.0 + 68.0 + 30.0 + 6.0 + 8.0
         );
 
