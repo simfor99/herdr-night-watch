@@ -20,7 +20,6 @@ const ID_START: &str = "start";
 const ID_OBSERVE: &str = "observe";
 const ID_STOP: &str = "stop";
 const ID_LOG: &str = "log";
-const ID_QUOTA_SHOW_GLM: &str = "quota_show_glm";
 const ID_QUOTA_SHOW_AGI: &str = "quota_show_agi";
 const ID_QUOTA_SHOW_CODEX: &str = "quota_show_codex";
 const ID_QUOTA_SHOW_CLAUDE: &str = "quota_show_claude";
@@ -409,10 +408,6 @@ impl App {
             ID_OBSERVE => backend::start(true),
             ID_STOP => backend::stop("tray_menu"),
             ID_LOG => backend::open_log(),
-            ID_QUOTA_SHOW_GLM => {
-                let show = !window_settings::live_status_quota_show_glm();
-                window_settings::set_live_status_quota_show_glm(show)
-            }
             ID_QUOTA_SHOW_AGI => {
                 let show = !window_settings::live_status_quota_show_agi();
                 window_settings::set_live_status_quota_show_agi(show)
@@ -479,10 +474,6 @@ impl App {
                 ID_OBSERVE => "Beobachtung gestartet - kein Shutdown".into(),
                 ID_STOP => "Nachtmodus gestoppt".into(),
                 ID_LOG => "Protokoll geöffnet".into(),
-                ID_QUOTA_SHOW_GLM => self
-                    .language
-                    .text("GLM-Anzeige geändert", "GLM display setting changed")
-                    .into(),
                 ID_QUOTA_SHOW_AGI => self
                     .language
                     .text("AGI-Anzeige geändert", "AGI display setting changed")
@@ -793,13 +784,6 @@ fn menu_for(
         language.text("KI-Limits (Setup)", "AI limits (setup)"),
         true,
     );
-    let _ = quota_setup_submenu.append(&CheckMenuItem::with_id(
-        ID_QUOTA_SHOW_GLM,
-        "GLM (Z.ai)",
-        true,
-        window_settings::live_status_quota_show_glm(),
-        None,
-    ));
     let _ = quota_setup_submenu.append(&CheckMenuItem::with_id(
         ID_QUOTA_SHOW_AGI,
         "AGI (Antigravity)",
@@ -1152,12 +1136,11 @@ mod tests {
     #[test]
     fn quota_provider_tray_ids_are_distinct() {
         let ids = [
-            super::ID_QUOTA_SHOW_GLM,
             super::ID_QUOTA_SHOW_AGI,
             super::ID_QUOTA_SHOW_CODEX,
             super::ID_QUOTA_SHOW_CLAUDE,
         ];
         let set: std::collections::HashSet<_> = ids.iter().collect();
-        assert_eq!(set.len(), 4);
+        assert_eq!(set.len(), ids.len());
     }
 }

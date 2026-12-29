@@ -1,4 +1,4 @@
-//! KI-Budget-Limits (GLM, Agy, Codex, Claude, Qwen) Telemetry & Management for Herdr Night Watch.
+//! KI-Budget-Limits (Agy, Codex, Claude, Qwen) Telemetry & Management for Herdr Night Watch.
 //!
 //! Provides data structures, parsers, and background sampling for provider quotas.
 //! Fail-closed: values are strictly informational and never participate in shutdown decisions.
@@ -32,7 +32,6 @@ unsafe extern "system" {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderId {
-    Glm,
     Agy,
     Codex,
     Claude,
@@ -66,7 +65,7 @@ impl ClaudeQuotaStatus {
 /// Number of providers the settings tab can ever list. Keep in sync with
 /// `ProviderId`; the satellite height derives from this so a newly added
 /// provider never clips off-screen.
-pub const PROVIDER_COUNT: usize = 5;
+pub const PROVIDER_COUNT: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodexObservationSource {
@@ -434,9 +433,8 @@ impl ProviderQuota {
             week_percent,
             week_reset,
             is_throttled,
-            // Z.ai and the QwenCloud Token Plan renew their large window
-            // monthly; a live Qwen payload may correct this per cycle field.
-            month_cycle: matches!(id, ProviderId::Glm | ProviderId::Qwen),
+            // Qwen's Token Plan renews monthly unless the payload reports a weekly window.
+            month_cycle: id == ProviderId::Qwen,
             cycle_days: None,
             week_consumed_pct: None,
             week_reset_epoch: None,
@@ -473,7 +471,7 @@ impl ProviderQuota {
     }
 
     pub fn cycle_label(&self) -> &'static str {
-        if self.month_cycle || self.id == ProviderId::Glm {
+        if self.month_cycle {
             "Mo"
         } else if let Some(reset) = &self.week_reset {
             if reset.starts_with("01.") { "Mo" } else { "Wk" }
@@ -2485,7 +2483,6 @@ impl QuotaSnapshot {
     /// Initial empty snapshot until live provider data is available.
     pub fn measured_baseline() -> Self {
         let providers = vec![
-            ProviderQuota::new(ProviderId::Glm, "GLM", "Z.ai", None, None, None, None),
             ProviderQuota::new(
                 ProviderId::Agy,
                 "AGY",
@@ -2613,31 +2610,6 @@ fn apply_pool_reach_cap(
         fc.badge_text = fc.localized_upper_line(Language::German);
         fc.summary_text = fc.localized_lower_line(Language::German);
     }
-}
-
-/// Helper to parse GLM JSON limit objects where percentage is CONSUMPTION.
-/// Remaining = 100 - used.
-#[allow(dead_code)]
-pub fn parse_glm_limits(json_str: &str) -> Option<(Option<u8>, Option<u8>)> {
-    let value: serde_json::Value = serde_json::from_str(json_str).ok()?;
-    let limits = value.get("data")?.get("limits")?.as_array()?;
-
-    let mut five_hour = None;
-    let mut week = None;
-
-    for item in limits {
-        let limit_type = item.get("type")?.as_str()?;
-        let used_pct = item.get("percentage")?.as_f64()? as u8;
-        let remaining_pct = 100u8.saturating_sub(used_pct);
-
-        if limit_type == "TOKENS_LIMIT" {
-            five_hour = Some(remaining_pct);
-        } else if limit_type == "TIME_LIMIT" {
-            week = Some(remaining_pct);
-        }
-    }
-
-    Some((five_hour, week))
 }
 
 /// Helper to parse Agy TSV lines from `agy -p "/usage"`.
@@ -2940,68 +2912,6 @@ pub fn update_snapshot_with_agy_tsv(snapshot: &mut QuotaSnapshot, tsv: &str) {
         }
         agy.is_throttled =
             agy.week_percent.unwrap_or(100) == 0 || agy.five_hour_percent.unwrap_or(100) == 0;
-    }
-    snapshot.has_throttle = snapshot.alarm_throttle();
-    snapshot.last_updated = Some(Instant::now());
-}
-
-pub fn update_snapshot_with_glm_json(snapshot: &mut QuotaSnapshot, json_str: &str) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else {
-        return;
-    };
-    let Some(limits) = value
-        .get("data")
-        .and_then(|d| d.get("limits"))
-        .and_then(|l| l.as_array())
-    else {
-        return;
-    };
-
-    if let Some(glm) = snapshot
-        .providers
-        .iter_mut()
-        .find(|p| p.id == ProviderId::Glm)
-    {
-        for item in limits {
-            let Some(limit_type) = item.get("type").and_then(|t| t.as_str()) else {
-                continue;
-            };
-            let used_pct = item
-                .get("percentage")
-                .and_then(|p| p.as_f64())
-                .map(|f| f as u8)
-                .unwrap_or(0);
-            let remaining_pct = 100u8.saturating_sub(used_pct);
-            let next_reset_ms = item.get("nextResetTime").and_then(|t| t.as_i64());
-
-            if limit_type == "TOKENS_LIMIT" {
-                glm.five_hour_percent = Some(remaining_pct);
-                if let Some(ms) = next_reset_ms {
-                    let secs = ms / 1000;
-                    let offset_mins = local_timezone_offset_minutes() as i64;
-                    let local_secs = secs + offset_mins * 60;
-                    let day_secs = local_secs.rem_euclid(86400);
-                    let h = (day_secs / 3600) as u32;
-                    let m = ((day_secs % 3600) / 60) as u32;
-                    glm.five_hour_reset = Some(format!("{h:02}:{m:02}"));
-                }
-            } else if limit_type == "TIME_LIMIT" {
-                glm.week_percent = Some(remaining_pct);
-                if let Some(ms) = next_reset_ms {
-                    let secs = ms / 1000;
-                    let offset_mins = local_timezone_offset_minutes() as i64;
-                    let local_secs = secs + offset_mins * 60;
-                    let days = local_secs / 86400;
-                    let (_y, month, d) = days_to_ymd(days);
-                    let day_secs = local_secs.rem_euclid(86400);
-                    let h = (day_secs / 3600) as u32;
-                    let min = ((day_secs % 3600) / 60) as u32;
-                    glm.week_reset = Some(format!("{d:02}.{month:02}. ({h:02}:{min:02})"));
-                }
-            }
-        }
-        glm.is_throttled =
-            glm.week_percent.unwrap_or(100) == 0 || glm.five_hour_percent.unwrap_or(100) == 0;
     }
     snapshot.has_throttle = snapshot.alarm_throttle();
     snapshot.last_updated = Some(Instant::now());
@@ -3520,17 +3430,15 @@ enum LegacyQuota {
     Codex,
     Claude,
     Agy,
-    Glm,
     Qwen,
 }
 
 impl LegacyQuota {
     /// Allowlist of embedded queries.
-    const ALL: [LegacyQuota; 5] = [
+    const ALL: [LegacyQuota; 4] = [
         LegacyQuota::Codex,
         LegacyQuota::Claude,
         LegacyQuota::Agy,
-        LegacyQuota::Glm,
         LegacyQuota::Qwen,
     ];
 
@@ -3540,7 +3448,6 @@ impl LegacyQuota {
             LegacyQuota::Codex => "codex",
             LegacyQuota::Claude => "claude",
             LegacyQuota::Agy => "agy",
-            LegacyQuota::Glm => "glm",
             LegacyQuota::Qwen => "qwen",
         }
     }
@@ -3641,10 +3548,6 @@ fn legacy_quota_command(quota: LegacyQuota) -> (&'static [&'static str], std::ti
             &["python3", "-c", include_str!("../tools/fetch_agy_quota.py")],
             Duration::from_secs(30),
         ),
-        LegacyQuota::Glm => (
-            &["bash", "-c", include_str!("../tools/fetch_glm.sh")],
-            Duration::from_secs(12),
-        ),
         LegacyQuota::Qwen => (
             &[
                 "python3",
@@ -3657,7 +3560,7 @@ fn legacy_quota_command(quota: LegacyQuota) -> (&'static [&'static str], std::ti
 }
 
 /// Feeds one embedded query answer into the measurements. A failed query
-/// (`None`) keeps the last values of AGY and GLM, lets Codex and Claude run
+/// (`None`) keeps the last values of AGY, lets Codex and Claude run
 /// through their expiry handling and clears Qwen without a new timestamp,
 /// exactly as the channel samples do.
 #[cfg(any(windows, test))]
@@ -3672,11 +3575,6 @@ fn apply_legacy_quota_output(
         LegacyQuota::Agy => {
             if let Some(json) = output {
                 update_snapshot_with_agy_json(snapshot, json);
-            }
-        }
-        LegacyQuota::Glm => {
-            if let Some(json) = output {
-                update_snapshot_with_glm_json(snapshot, json);
             }
         }
         LegacyQuota::Qwen => {
@@ -3751,9 +3649,6 @@ fn apply_provider_samples<'a>(
 ) {
     if let Some(agy) = read("agy") {
         update_snapshot_with_agy_json(snapshot, agy);
-    }
-    if let Some(glm) = read("glm") {
-        update_snapshot_with_glm_json(snapshot, glm);
     }
     apply_codex_fetch_output(snapshot, read("codex"));
     apply_claude_fetch_output(snapshot, read("claude"));
@@ -4001,16 +3896,6 @@ pub fn fetch_live_snapshot(current: &QuotaSnapshot, show_qwen: bool) -> QuotaSna
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .unwrap_or("null"),
     );
-    let (program, args) = legacy_quota_command(LegacyQuota::Glm)
-        .0
-        .split_first()
-        .expect("embedded GLM command");
-    if let Ok(output) = std::process::Command::new(program).args(args).output()
-        && output.status.success()
-    {
-        let json = String::from_utf8_lossy(&output.stdout);
-        update_snapshot_with_glm_json(&mut updated, &json);
-    }
     let codex_json = std::process::Command::new("python3")
         .arg("-c")
         .arg(include_str!("../tools/fetch_codex_quota.py"))
@@ -4069,7 +3954,7 @@ mod tests {
     #[test]
     fn test_quota_snapshot_baseline() {
         let snapshot = QuotaSnapshot::measured_baseline();
-        assert_eq!(snapshot.providers.len(), 5);
+        assert_eq!(snapshot.providers.len(), 4);
         assert!(!snapshot.has_throttle);
 
         let qwen = snapshot.get(ProviderId::Qwen).expect("Qwen present");
@@ -4078,13 +3963,6 @@ mod tests {
         assert_eq!(qwen.five_hour_percent, None);
         assert_eq!(qwen.week_percent, None);
         assert!(!qwen.is_throttled);
-
-        let glm = snapshot.get(ProviderId::Glm).expect("GLM present");
-        assert_eq!(glm.five_hour_percent, None);
-        assert_eq!(glm.five_hour_reset, None);
-        assert_eq!(glm.week_percent, None);
-        assert_eq!(glm.week_reset, None);
-        assert!(!glm.is_throttled);
 
         let agy = snapshot.get(ProviderId::Agy).expect("AGY present");
         assert_eq!(agy.five_hour_percent, None);
@@ -4173,16 +4051,16 @@ mod tests {
         assert!(agy.is_throttled);
 
         // Healthy budgets stay active.
-        let glm = ProviderQuota::new(
-            ProviderId::Glm,
-            "GLM",
-            "Z.ai",
+        let codex = ProviderQuota::new(
+            ProviderId::Codex,
+            "Codex",
+            "OpenAI",
             Some(90),
             Some("16:41".into()),
             Some(85),
             Some("01.10.".into()),
         );
-        assert!(!glm.is_throttled);
+        assert!(!codex.is_throttled);
     }
 
     #[test]
@@ -4463,21 +4341,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_glm_limits() {
-        let json = r#"{
-            "data": {
-                "limits": [
-                    {"type": "TOKENS_LIMIT", "percentage": 24.0},
-                    {"type": "TIME_LIMIT", "percentage": 25.0}
-                ]
-            }
-        }"#;
-        let (five_h, wk) = parse_glm_limits(json).expect("valid parse");
-        assert_eq!(five_h, Some(76));
-        assert_eq!(wk, Some(75));
-    }
-
-    #[test]
     fn test_parse_agy_tsv() {
         let tsv = "Gemini Models\tFive Hour Limit Remaining\t98%\t2026-09-18T15:53:00Z\nGemini Models\tWeekly Limit Remaining\t100%\t2026-09-25T10:53:00Z";
         let (five_h, wk) = parse_agy_tsv(tsv).expect("valid parse");
@@ -4589,41 +4452,36 @@ mod tests {
     }
 
     #[test]
-    fn glm_satellite_lines_light_correctly_2026_11_10() {
-        // Live satellite 10.11.2026 12:06: run the real snapshot update, then
-        // the real extracted lights for both rendered lines.
-        let mut snapshot = QuotaSnapshot::measured_baseline();
-        update_snapshot_with_glm_json(
-            &mut snapshot,
-            r#"{"code":200,"data":{"limits":[
-                {"type":"TIME_LIMIT","unit":5,"number":1,"usage":4000,"currentValue":21,"remaining":3979,"percentage":1,"nextResetTime":1796139274996},
-                {"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":89,"nextResetTime":1794310620069}
-            ]},"success":true}"#,
+    fn monthly_satellite_lines_show_reserve_and_low_session_balance() {
+        let qwen = ProviderQuota::new(
+            ProviderId::Qwen,
+            "Qwen",
+            "Alibaba",
+            Some(11),
+            Some("12:37".into()),
+            Some(99),
+            Some("01.12. (12:00)".into()),
         );
-        let glm = snapshot.get(ProviderId::Glm).expect("GLM present");
-        let mut fc = pacing_forecast_with_cycle_days(
-            glm.is_throttled,
-            glm.week_percent,
-            glm.week_reset.as_deref(),
-            glm.five_hour_percent,
-            glm.five_hour_reset.as_deref(),
-            glm.cycle_days,
-            glm.week_consumed_pct,
+        let fc = pacing_forecast_with_cycle_days(
+            qwen.is_throttled,
+            qwen.week_percent,
+            qwen.week_reset.as_deref(),
+            qwen.five_hour_percent,
+            qwen.five_hour_reset.as_deref(),
+            qwen.cycle_days,
+            qwen.week_consumed_pct,
             Some((2026, 11, 10)),
             Some((12, 6)),
         );
-        // The five-hour forecast is time-of-day based; pin it to the capture
-        // (11 % remaining, reset 12:37 at 12:06) regardless of host timezone.
-        fc.five_hour_forecast = calculate_five_hour_forecast(Some(11), Some("12:37"), (12, 6));
         let month = runway_light(
-            glm.is_throttled,
-            glm.week_percent.unwrap_or(100),
+            qwen.is_throttled,
+            qwen.week_percent.unwrap_or(100),
             false,
             &fc,
         );
         let five = runway_light(
-            glm.is_throttled,
-            glm.five_hour_percent.unwrap_or(100),
+            qwen.is_throttled,
+            qwen.five_hour_percent.unwrap_or(100),
             true,
             &fc,
         );
@@ -4763,9 +4621,9 @@ mod tests {
         let today = (2026, 9, 18);
         let now = (14, 0);
 
-        // GLM: 75% remaining, reset 01.10 (13 days away, 17 days elapsed of 30) -> Surplus
+        // Monthly window: 75% remaining, reset 01.10 (13 days away, 17 days elapsed of 30) -> Surplus
         // 5h: 76% remaining, reset 16:41 (161 mins away, 139 mins elapsed) -> lasts until 21:20 (+5 Stunden)
-        let glm_fc = pacing_forecast_for(
+        let monthly = pacing_forecast_for(
             false,
             Some(75),
             Some("01.10."),
@@ -4774,10 +4632,10 @@ mod tests {
             Some(today),
             Some(now),
         );
-        assert_eq!(glm_fc.health, PacingHealth::Surplus);
-        assert!(glm_fc.pace_ratio.unwrap() < 0.6);
-        assert_eq!(glm_fc.badge_text, "+4h 39m Reserve (21:20)");
-        assert_eq!(glm_fc.summary_text, "+>30 Tage Reserve");
+        assert_eq!(monthly.health, PacingHealth::Surplus);
+        assert!(monthly.pace_ratio.unwrap() < 0.6);
+        assert_eq!(monthly.badge_text, "+4h 39m Reserve (21:20)");
+        assert_eq!(monthly.summary_text, "+>30 Tage Reserve");
 
         // AGI: 100% remaining, reset 25.09 (7 days away, 0 consumed) -> Surplus / buffer
         let agi_fc = pacing_forecast_for(
@@ -4893,8 +4751,8 @@ mod tests {
             "Reset 23.09."
         );
 
-        // GLM surplus: >14 days delta maps to +>30 Tage Reserve / +>30 days reserve
-        let glm_fc = pacing_forecast_for(
+        // Monthly surplus: >14 days delta maps to +>30 Tage Reserve / +>30 days reserve
+        let monthly = pacing_forecast_for(
             false,
             Some(75),
             Some("01.10."),
@@ -4904,19 +4762,19 @@ mod tests {
             Some(now),
         );
         assert_eq!(
-            glm_fc.localized_upper_line(Language::German),
+            monthly.localized_upper_line(Language::German),
             "+4h 39m Reserve (21:20)"
         );
         assert_eq!(
-            glm_fc.localized_upper_line(Language::English),
+            monthly.localized_upper_line(Language::English),
             "+4h 39m reserve (21:20)"
         );
         assert_eq!(
-            glm_fc.localized_lower_line(Language::German),
+            monthly.localized_lower_line(Language::German),
             "+>30 Tage Reserve"
         );
         assert_eq!(
-            glm_fc.localized_lower_line(Language::English),
+            monthly.localized_lower_line(Language::English),
             "+>30 days reserve"
         );
 
@@ -4968,8 +4826,8 @@ mod tests {
     }
 
     #[test]
-    fn test_simon_glm_2218_past_cycle_scenario() {
-        // Simon's exact scenario: current time is 22:18, GLM has 76% remaining, reset was 16:41.
+    fn five_hour_reset_before_the_current_cycle_does_not_trigger_a_warning() {
+        // At 22:18 the quota has 76% remaining and the last reset was 16:41.
         // 16:41 was 5.6 hours ago (>300 mins diff). It must NOT calculate false burst rate or trigger WARN!
         let today = (2026, 9, 18);
         let now = (22, 18);
@@ -5051,9 +4909,16 @@ mod tests {
             .expect("acc2 card");
         assert_eq!(card.week_percent, Some(99));
         assert!(snapshot.get_card(ProviderId::Agy, None).is_none());
-        // The other providers keep their positions around the AGY block.
-        assert_eq!(snapshot.providers[0].id, ProviderId::Glm);
-        assert_eq!(snapshot.providers[4].id, ProviderId::Claude);
+        assert_eq!(
+            snapshot.providers.iter().map(|card| card.id).collect::<Vec<_>>(),
+            [
+                ProviderId::Agy,
+                ProviderId::Agy,
+                ProviderId::Codex,
+                ProviderId::Claude,
+                ProviderId::Qwen,
+            ]
+        );
     }
 
     #[test]
@@ -5517,20 +5382,6 @@ mod tests {
         let expected = format!("25.09. ({:02}:{:02})", total / 60, total % 60);
         assert_eq!(agi.week_reset, Some(expected));
         assert!(agi.five_hour_reset.is_some());
-    }
-
-    #[test]
-    fn test_update_snapshot_with_glm_json() {
-        let mut snapshot = QuotaSnapshot::measured_baseline();
-        let json = r#"{"code":200,"msg":"Operation successful","data":{"limits":[{"type":"TIME_LIMIT","unit":5,"number":1,"usage":4000,"currentValue":1039,"remaining":2961,"percentage":25,"nextResetTime":1790868874997,"usageDetails":[]},{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":7,"nextResetTime":1789822910132}],"level":"max"},"success":true}"#;
-        update_snapshot_with_glm_json(&mut snapshot, json);
-        let glm = snapshot.get(ProviderId::Glm).expect("GLM exists");
-        assert_eq!(glm.five_hour_percent, Some(93)); // 100 - 7 = 93
-        assert_eq!(glm.week_percent, Some(75)); // 100 - 25 = 75
-        assert!(glm.week_reset.as_ref().unwrap().starts_with("01.10. ("));
-        assert!(glm.week_reset.as_ref().unwrap().ends_with(')'));
-        assert!(glm.five_hour_reset.is_some());
-        assert_eq!(glm.cycle_label(), "Mo");
     }
 
     #[test]
@@ -7621,10 +7472,6 @@ mod track56_pool_pacing_tests {
             "missing_fetchers": [42, null, {"name": "codex"}, "unknown", "codex", "codex", "glm"],
             "providers": {"codex": "", "glm": " "}
         });
-        update_snapshot_with_glm_json(
-            &mut snapshot,
-            r#"{"data":{"limits":[{"type":"TIME_LIMIT","percentage":25}]}}"#,
-        );
         let mut started = Vec::new();
         assert_eq!(
             refresh_with_channel_generation(
@@ -7635,14 +7482,9 @@ mod track56_pool_pacing_tests {
                 |_| None,
                 &mut started
             ),
-            ChannelQuotaSample::Measured(vec![LegacyQuota::Codex, LegacyQuota::Glm])
+            ChannelQuotaSample::Measured(vec![LegacyQuota::Codex])
         );
-        assert_eq!(started, [LegacyQuota::Codex, LegacyQuota::Glm]);
-        // Fehlgeschlagene Abfragen: die letzten Werte bleiben stehen.
-        assert_eq!(
-            snapshot.get(ProviderId::Glm).unwrap().week_percent,
-            Some(75)
-        );
+        assert_eq!(started, [LegacyQuota::Codex]);
     }
 
     #[test]
@@ -7767,16 +7609,12 @@ mod track56_pool_pacing_tests {
             &mut snapshot,
             r#"{"version":1,"active_account":null,"pooled_count":1,"pool_next_refill_epoch":null,"accounts":[{"id":null,"label":null,"email":null,"is_active":true,"auth_state":"ok","five_hour_pct":98,"five_hour_reset":null,"week_pct":100,"week_reset":"2026-12-02T11:12:28Z"}]}"#,
         );
-        update_snapshot_with_glm_json(
-            &mut snapshot,
-            r#"{"data":{"limits":[{"type":"TIME_LIMIT","percentage":25}]}}"#,
-        );
         let measured_at = snapshot.last_updated;
         let payload = serde_json::json!({
             "pending": false,
             "quota_generation": 5,
-            "missing_fetchers": ["codex", "claude", "agy", "glm", "qwen"],
-            "providers": {"codex": null, "claude": null, "agy": null, "glm": null, "qwen": null}
+            "missing_fetchers": ["codex", "claude", "agy", "qwen"],
+            "providers": {"codex": null, "claude": null, "agy": null, "qwen": null}
         });
         let mut started = Vec::new();
         let sample = refresh_with_channel_generation(
@@ -7793,11 +7631,10 @@ mod track56_pool_pacing_tests {
                 LegacyQuota::Codex,
                 LegacyQuota::Claude,
                 LegacyQuota::Agy,
-                LegacyQuota::Glm,
                 LegacyQuota::Qwen
             ])
         );
-        assert_eq!(started.len(), 5);
+        assert_eq!(started.len(), 4);
         // Ein Fehlschlag tarnt sich nicht als frische Messung.
         assert_eq!(snapshot.last_updated, measured_at);
         assert_eq!(snapshot.get(ProviderId::Qwen).unwrap().week_percent, None);
@@ -7813,10 +7650,6 @@ mod track56_pool_pacing_tests {
             snapshot.get(ProviderId::Agy).unwrap().week_percent,
             Some(100)
         );
-        assert_eq!(
-            snapshot.get(ProviderId::Glm).unwrap().week_percent,
-            Some(75)
-        );
     }
 
     #[test]
@@ -7827,22 +7660,15 @@ mod track56_pool_pacing_tests {
                 LegacyQuota::Codex => include_str!("../tools/fetch_codex_quota.py"),
                 LegacyQuota::Claude => include_str!("../tools/fetch_claude_quota.py"),
                 LegacyQuota::Agy => include_str!("../tools/fetch_agy_quota.py"),
-                LegacyQuota::Glm => include_str!("../tools/fetch_glm.sh"),
                 LegacyQuota::Qwen => include_str!("../tools/fetch_qwen_quota.py"),
             };
             let expected_cap_secs = match quota {
                 LegacyQuota::Codex => 18,
                 LegacyQuota::Claude => 15,
                 LegacyQuota::Agy => 30,
-                LegacyQuota::Glm => 12,
                 LegacyQuota::Qwen => 20,
             };
-            let interpreter = if quota == LegacyQuota::Glm {
-                "bash"
-            } else {
-                "python3"
-            };
-            assert_eq!(arguments[..3], [interpreter, "-c", script], "{quota:?}");
+            assert_eq!(arguments[..3], ["python3", "-c", script], "{quota:?}");
             assert_eq!(
                 cap,
                 std::time::Duration::from_secs(expected_cap_secs),
@@ -7893,52 +7719,28 @@ def fetch_provider_status(adapter, *, write_quotas):
         assert_eq!(answer["active_account"], "fixture");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn missing_glm_fetcher_uses_embedded_script() {
+    fn retired_glm_sample_does_not_change_the_card_set_or_measurement_time() {
         let payload = serde_json::json!({
             "quota_generation": 1,
-            "providers": {"glm": null},
-            "missing_fetchers": ["glm"]
+            "providers": {"glm": r#"{"data":{"limits":[{"type":"TIME_LIMIT","percentage":37}]}}"#}
         });
         let mut snapshot = QuotaSnapshot::measured_baseline();
-        let ChannelQuotaSample::Measured(unserved) =
-            apply_channel_quotas_payload(&mut snapshot, 1, &payload, false)
-        else {
-            panic!("expected missing embedded GLM query");
-        };
-        assert_eq!(unserved, [LegacyQuota::Glm]);
-
-        let started = Instant::now();
-        run_legacy_quota_samples(
-            &mut snapshot,
-            &unserved,
-            || false,
-            started + std::time::Duration::from_secs(30),
-            || started,
-            |quota, _| {
-                let (arguments, _) = legacy_quota_command(quota);
-                assert_eq!(arguments[0], "bash");
-                // Neither the script nor curl can read host credentials or
-                // find an external executable in this shell.
-                let output = std::process::Command::new("/bin/bash")
-                    .args(&arguments[1..])
-                    .current_dir("/")
-                    .env_clear()
-                    .env("HOME", "/dev/null")
-                    .env("PATH", "/dev/null")
-                    .env("ZAI_API_KEY", "fixture")
-                    .env(
-                        "BASH_FUNC_curl%%",
-                        r#"() { printf '%s' '{"data":{"limits":[{"type":"TIME_LIMIT","percentage":37}]}}'; }"#,
-                    )
-                    .output()
-                    .expect("run embedded GLM script");
-                assert!(output.status.success());
-                Some(String::from_utf8(output.stdout).expect("GLM JSON"))
-            },
+        let last_updated = snapshot.last_updated;
+        assert_eq!(
+            apply_channel_quotas_payload(&mut snapshot, 1, &payload, false),
+            ChannelQuotaSample::Measured(vec![])
         );
-        assert_eq!(snapshot.get(ProviderId::Glm).unwrap().week_percent, Some(63));
+        assert_eq!(snapshot.last_updated, last_updated);
+        assert_eq!(
+            snapshot.providers.iter().map(|card| card.id).collect::<Vec<_>>(),
+            [
+                ProviderId::Agy,
+                ProviderId::Codex,
+                ProviderId::Claude,
+                ProviderId::Qwen,
+            ]
+        );
     }
 
     #[test]
@@ -8008,7 +7810,6 @@ def fetch_provider_status(adapter, *, write_quotas):
                 (LegacyQuota::Codex, Duration::from_secs(18)),
                 (LegacyQuota::Claude, Duration::from_secs(15)),
                 (LegacyQuota::Agy, Duration::from_secs(30)),
-                (LegacyQuota::Glm, Duration::from_secs(12)),
                 (LegacyQuota::Qwen, Duration::from_secs(20)),
             ]
         );
@@ -8028,7 +7829,7 @@ def fetch_provider_status(adapter, *, write_quotas):
 
         let payload = serde_json::json!({
             "quota_generation": 1,
-            "providers": {"glm": "{}"},
+            "providers": {},
             "missing_fetchers": ["codex", "claude", "agy", "qwen"]
         });
         let mut snapshot = QuotaSnapshot::measured_baseline();
@@ -8112,7 +7913,7 @@ def fetch_provider_status(adapter, *, write_quotas):
         );
 
         // Once Pending is observed, the wait continues within the 30s TOTAL_BUDGET
-        // even across subsequent Waiting polls, and runs the missing GLM fallback
+        // even across subsequent Waiting polls, and runs the missing Codex fallback
         // in the same refresh.
         let pending_payload = serde_json::json!({
             "pending": true,
@@ -8123,8 +7924,8 @@ def fetch_provider_status(adapter, *, write_quotas):
         let measured_payload = serde_json::json!({
             "pending": false,
             "quota_generation": 1,
-            "missing_fetchers": ["glm"],
-            "providers": {"agy": agy, "glm": null}
+            "missing_fetchers": ["codex"],
+            "providers": {"agy": agy, "codex": null}
         });
 
         let clock = Cell::new(started);
@@ -8166,8 +7967,8 @@ def fetch_provider_status(adapter, *, write_quotas):
                     deadline,
                     move || legacy_now,
                     |quota, _| {
-                        assert_eq!(quota, LegacyQuota::Glm);
-                        Some(r#"{"code":200,"msg":"Operation successful","data":{"limits":[{"type":"TIME_LIMIT","unit":5,"number":1,"usage":4000,"currentValue":1600,"remaining":2400,"percentage":40,"nextResetTime":1790868874997,"usageDetails":[]},{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":12,"nextResetTime":1789822910132}],"level":"max"},"success":true}"#.to_string())
+                        assert_eq!(quota, LegacyQuota::Codex);
+                        Some(CODEX_CHANNEL_JSON.to_string())
                     },
                 );
             },
@@ -8177,7 +7978,7 @@ def fetch_provider_status(adapter, *, write_quotas):
         assert!(clock.get().duration_since(started) < Duration::from_secs(6));
         assert_eq!(
             legacy_calls.into_inner(),
-            vec![(vec![LegacyQuota::Glm], Duration::from_secs(30))]
+            vec![(vec![LegacyQuota::Codex], Duration::from_secs(30))]
         );
         assert_eq!(
             updated
@@ -8186,8 +7987,7 @@ def fetch_provider_status(adapter, *, write_quotas):
                 .week_percent,
             Some(97)
         );
-        let glm = updated.get(ProviderId::Glm).unwrap();
-        assert_eq!(glm.five_hour_percent, Some(88));
-        assert_eq!(glm.week_percent, Some(60));
+        let codex = updated.get(ProviderId::Codex).unwrap();
+        assert_eq!(codex.week_percent, Some(28));
     }
 }

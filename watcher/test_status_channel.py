@@ -189,7 +189,7 @@ class StatusChannelTests(unittest.TestCase):
                     self.assertIn('agy', refresher._providers)
                     self.assertIn('qwen', refresher._providers)
                     self.assertEqual(popen.call_count, 1)
-                self.assertEqual(fetch.call_count, 13)
+                self.assertEqual(fetch.call_count, 10)
 
                 hidden = refresher.snapshot(show_qwen=False)
                 self.assertNotIn('qwen', hidden['providers'])
@@ -204,7 +204,7 @@ class StatusChannelTests(unittest.TestCase):
                 self.assertIn('qwen', current['providers'])
                 self.assertEqual(popen.call_count, 2)
                 # Base providers are still fresh, so only Qwen ran in generation 4.
-                self.assertEqual(fetch.call_count, 14)
+                self.assertEqual(fetch.call_count, 11)
                 self.assertNotIn('qwen', refresher.snapshot(show_qwen=False)['providers'])
             finally:
                 refresher._stop.set()
@@ -219,6 +219,9 @@ class StatusChannelTests(unittest.TestCase):
         completed = queue.Queue()
         advance = queue.Queue()
         started_calls = []
+        base_fetchers = [
+            'fetch_agy_quota.py', 'fetch_claude_quota.py', 'fetch_codex_quota.py',
+        ]
 
         def wait_for_next_cycle(timeout):
             completed.put(None)
@@ -240,10 +243,7 @@ class StatusChannelTests(unittest.TestCase):
             try:
                 refresher.snapshot(show_qwen=False)
                 completed.get(timeout=3)
-                self.assertEqual(sorted(started_calls), [
-                    'fetch_agy_quota.py', 'fetch_claude_quota.py',
-                    'fetch_codex_quota.py', 'fetch_glm.sh',
-                ])
+                self.assertEqual(sorted(started_calls), base_fetchers)
                 started_calls.clear()
 
                 # Enabling Qwen while base is fresh runs only Qwen (no double queries).
@@ -268,8 +268,7 @@ class StatusChannelTests(unittest.TestCase):
                 clock[0] = 150.0
                 advance.put(False)
                 completed.get(timeout=3)
-                self.assertNotIn('fetch_qwen_quota.py', started_calls)
-                self.assertEqual(len(started_calls), 4)
+                self.assertEqual(sorted(started_calls), base_fetchers)
                 self.assertEqual(popen.call_count, 1)
                 self.assertEqual(refresher._generation, 3)
                 self.assertEqual(refresher._providers['qwen'], 'fetch_qwen_quota.py-gen')
@@ -311,7 +310,7 @@ class StatusChannelTests(unittest.TestCase):
             (tools_dir / 'fetch_agy_quota.py').write_text("print('ok')\n", encoding='utf-8')
             (tools_dir / 'fetch_codex_quota.py').write_text("print('ok')\n", encoding='utf-8')
             (tools_dir / 'fetch_claude_quota.py').write_text("print('ok')\n", encoding='utf-8')
-            # fetch_glm.sh and fetch_qwen_quota.py are absent.
+            # fetch_qwen_quota.py is absent.
 
             refresher = channel.QuotaRefresher(
                 tools_dir=tools_dir, refresh_interval=45.0, idle_pause=120.0,
@@ -333,7 +332,7 @@ class StatusChannelTests(unittest.TestCase):
                     completed.get(timeout=3)
                     snap1 = refresher.snapshot(show_qwen=True)
                     self.assertIn('qwen', snap1['providers'])
-                    self.assertEqual(snap1['missing_fetchers'], ['glm', 'qwen'])
+                    self.assertEqual(snap1['missing_fetchers'], ['qwen'])
 
                     clock[0] = 54.0
                     snap1_poll = refresher.snapshot(show_qwen=True)
@@ -345,14 +344,14 @@ class StatusChannelTests(unittest.TestCase):
                     completed.get(timeout=3)
                     self.assertEqual(refresher._generation, 2)
                     self.assertIn('qwen', refresher._providers)
-                    self.assertEqual(refresher._missing_fetchers, ['glm', 'qwen'])
+                    self.assertEqual(refresher._missing_fetchers, ['qwen'])
 
                     clock[0] = 135.0
                     advance.put(False)
                     completed.get(timeout=3)
                     self.assertEqual(refresher._generation, 3)
                     self.assertNotIn('qwen', refresher._providers)
-                    self.assertEqual(refresher._missing_fetchers, ['glm'])
+                    self.assertEqual(refresher._missing_fetchers, [])
                 finally:
                     refresher._stop.set()
                     advance.put(True)
@@ -385,38 +384,38 @@ class StatusChannelTests(unittest.TestCase):
         child.wait.assert_called_once()
         self.assertGreater(child.wait.call_args.kwargs['timeout'], 0)
 
-    def test_relative_tools_dir_executes_shell_script_without_path_lookup(self):
+    def test_relative_tools_dir_executes_local_script_without_path_lookup(self):
         with tempfile.TemporaryDirectory() as folder:
             cwd = Path(folder) / 'cwd'
             path_dir = Path(folder) / 'path_bin'
             cwd.mkdir()
             path_dir.mkdir()
-            cwd_script = cwd / 'fetch_glm.sh'
-            cwd_script.write_text('#!/bin/sh\necho from-cwd\n', encoding='utf-8')
+            cwd_script = cwd / 'fetch_agy_quota.py'
+            cwd_script.write_text(f"#!{sys.executable}\nprint('from-cwd')\n", encoding='utf-8')
             cwd_script.chmod(0o755)
-            path_script = path_dir / 'fetch_glm.sh'
-            path_script.write_text('#!/bin/sh\necho from-path\n', encoding='utf-8')
+            path_script = path_dir / 'fetch_agy_quota.py'
+            path_script.write_text(f"#!{sys.executable}\nprint('from-path')\n", encoding='utf-8')
             path_script.chmod(0o755)
 
             prev_cwd = os.getcwd()
             try:
                 os.chdir(cwd)
                 with patch.dict(os.environ, {'PATH': f'{path_dir}{os.pathsep}{os.environ.get("PATH", "")}'}):
-                    resolved = channel._resolve_fetcher_script(Path('.'), 'fetch_glm.sh')
+                    resolved = channel._resolve_fetcher_script(Path('.'), 'fetch_agy_quota.py')
                     self.assertTrue(resolved.is_absolute())
                     self.assertEqual(resolved, Path(os.path.abspath(cwd_script)))
 
                     specs = dict((name, argv) for name, argv, _ in channel._quota_fetcher_specs(Path('.'), show_qwen=False))
-                    self.assertEqual(specs['glm'], [str(resolved)])
-                    self.assertTrue(os.path.isabs(specs['glm'][0]))
+                    self.assertEqual(specs['agy'], [sys.executable, str(resolved)])
+                    self.assertTrue(os.path.isabs(specs['agy'][1]))
 
                     # Even a bare relative script name must execute CWD's file, never PATH's.
                     self.assertEqual(
-                        channel._run_quota_fetcher(['fetch_glm.sh'], 5.0, threading.Event()),
+                        channel._run_quota_fetcher(['fetch_agy_quota.py'], 5.0, threading.Event()),
                         'from-cwd\n',
                     )
                     self.assertEqual(
-                        channel._run_quota_fetcher(specs['glm'], 5.0, threading.Event()),
+                        channel._run_quota_fetcher(specs['agy'], 5.0, threading.Event()),
                         'from-cwd\n',
                     )
             finally:
@@ -427,32 +426,32 @@ class StatusChannelTests(unittest.TestCase):
             root = Path(folder)
             lexical_tools = root / 'tools'
             lexical_tools.mkdir()
-            lexical_script = lexical_tools / 'fetch_glm.sh'
-            lexical_script.write_text('#!/bin/sh\necho from-lexical\n', encoding='utf-8')
+            lexical_script = lexical_tools / 'fetch_agy_quota.py'
+            lexical_script.write_text(f"#!{sys.executable}\nprint('from-lexical')\n", encoding='utf-8')
             lexical_script.chmod(0o755)
 
             release_app = root / 'releases' / 'v1' / 'app'
             release_tools = root / 'releases' / 'v1' / 'tools'
             release_app.mkdir(parents=True)
             release_tools.mkdir(parents=True)
-            target_script = release_tools / 'fetch_glm.sh'
-            target_script.write_text('#!/bin/sh\necho from-symlink-target\n', encoding='utf-8')
+            target_script = release_tools / 'fetch_agy_quota.py'
+            target_script.write_text(f"#!{sys.executable}\nprint('from-symlink-target')\n", encoding='utf-8')
             target_script.chmod(0o755)
 
             current_link = root / 'current'
             current_link.symlink_to(release_app)
             tools_dir = current_link / '..' / 'tools'
 
-            resolved = channel._resolve_fetcher_script(tools_dir, 'fetch_glm.sh')
+            resolved = channel._resolve_fetcher_script(tools_dir, 'fetch_agy_quota.py')
             self.assertTrue(resolved.is_absolute())
-            self.assertEqual(resolved, (tools_dir / 'fetch_glm.sh').absolute())
-            self.assertNotEqual(resolved, Path(os.path.abspath(tools_dir / 'fetch_glm.sh')))
+            self.assertEqual(resolved, (tools_dir / 'fetch_agy_quota.py').absolute())
+            self.assertNotEqual(resolved, Path(os.path.abspath(tools_dir / 'fetch_agy_quota.py')))
             self.assertEqual(resolved.resolve(), target_script.resolve())
 
             specs = dict((name, argv) for name, argv, _ in channel._quota_fetcher_specs(tools_dir, show_qwen=False))
-            self.assertEqual(specs['glm'], [str(resolved)])
+            self.assertEqual(specs['agy'], [sys.executable, str(resolved)])
             self.assertEqual(
-                channel._run_quota_fetcher(specs['glm'], 5.0, threading.Event()),
+                channel._run_quota_fetcher(specs['agy'], 5.0, threading.Event()),
                 'from-symlink-target\n',
             )
 
@@ -515,10 +514,10 @@ class StatusChannelTests(unittest.TestCase):
                         self.assertIn('qwen', snap1['providers'])
                         if qwen_present:
                             self.assertEqual(snap1['providers']['qwen'], 'qwen-gen-1\n')
-                            self.assertEqual(snap1['missing_fetchers'], ['glm'])
+                            self.assertNotIn('missing_fetchers', snap1)
                         else:
                             self.assertIsNone(snap1['providers']['qwen'])
-                            self.assertEqual(snap1['missing_fetchers'], ['glm', 'qwen'])
+                            self.assertEqual(snap1['missing_fetchers'], ['qwen'])
 
                         # Keep session active without re-arming Qwen (< refresh_interval).
                         clock[0] = 50.0
@@ -535,7 +534,7 @@ class StatusChannelTests(unittest.TestCase):
                         self.assertTrue(during_base['in_flight'])
                         self.assertEqual(during_base['quota_generation'], 1)
                         self.assertNotIn('qwen', during_base['providers'])
-                        self.assertEqual(during_base['missing_fetchers'], ['glm'])
+                        self.assertNotIn('missing_fetchers', during_base)
                         self.assertTrue(refresher._qwen_requested)
                         self.assertTrue(refresher._wake.is_set())
 
@@ -544,7 +543,7 @@ class StatusChannelTests(unittest.TestCase):
                         completed.get(timeout=3)
                         self.assertEqual(refresher._generation, 2)
                         self.assertNotIn('qwen', refresher._providers)
-                        self.assertEqual(refresher._missing_fetchers, ['glm'])
+                        self.assertEqual(refresher._missing_fetchers, [])
                         self.assertTrue(refresher._qwen_requested)
                         started_calls.clear()
 
@@ -557,10 +556,10 @@ class StatusChannelTests(unittest.TestCase):
                         self.assertFalse(refresher._qwen_requested)
                         if qwen_present:
                             self.assertEqual(snap3['providers']['qwen'], 'qwen-gen-2\n')
-                            self.assertEqual(snap3['missing_fetchers'], ['glm'])
+                            self.assertNotIn('missing_fetchers', snap3)
                         else:
                             self.assertIsNone(snap3['providers']['qwen'])
-                            self.assertEqual(snap3['missing_fetchers'], ['glm', 'qwen'])
+                            self.assertEqual(snap3['missing_fetchers'], ['qwen'])
                     finally:
                         release_base.set()
                         refresher._stop.set()
@@ -609,7 +608,7 @@ class StatusChannelTests(unittest.TestCase):
             if Path(argv[-1]).name == 'fetch_agy_quota.py':
                 other_running.set()
                 release_other.wait(timeout=5)
-            elif Path(argv[0]).name == 'fetch_glm.sh':
+            elif Path(argv[-1]).name == 'fetch_codex_quota.py':
                 if not other_running.wait(timeout=3):
                     raise AssertionError('other provider did not start')
                 raise failure
@@ -1030,8 +1029,10 @@ threading.Thread.start = start_and_wait_for_cancellation
             helper_dir.mkdir()
             shutil.copyfile(DIRECTORY / 'status_channel.py', helper_dir / 'status_channel.py')
             (tools_dir / 'fetch_agy_quota.py').write_text("print('{\"accounts\":[]}')\n", encoding='utf-8')
+            # A partial upgrade can still leave the retired script on disk.
+            glm_marker = tools_dir / 'glm-started'
             glm_sh = tools_dir / 'fetch_glm.sh'
-            glm_sh.write_text("#!/bin/sh\necho '{\"data\":{\"limits\":[]}}'\n", encoding='utf-8')
+            glm_sh.write_text('#!/bin/sh\ntouch "${0%/*}/glm-started"\necho "{}"\n', encoding='utf-8')
             glm_sh.chmod(0o755)
             (tools_dir / 'fetch_codex_quota.py').write_text("print('{\"week\":{\"remaining_percent\":50}}')\n", encoding='utf-8')
             (tools_dir / 'fetch_claude_quota.py').write_text("import sys; print('{\"week\":{\"used_percentage\":10}}')\n", encoding='utf-8')
@@ -1064,7 +1065,9 @@ threading.Thread.start = start_and_wait_for_cancellation
             self.assertFalse(quotas['pending'])
             self.assertGreaterEqual(quotas['quota_generation'], 1)
             self.assertIn('accounts', quotas['providers']['agy'])
-            self.assertIn('limits', quotas['providers']['glm'])
+            self.assertNotIn('glm', quotas['providers'])
+            self.assertNotIn('missing_fetchers', quotas)
+            self.assertFalse(glm_marker.exists())
             self.assertIn('remaining_percent', quotas['providers']['codex'])
             self.assertIn('used_percentage', quotas['providers']['claude'])
             self.assertNotIn('qwen', quotas['providers'])
@@ -1080,6 +1083,8 @@ threading.Thread.start = start_and_wait_for_cancellation
                 time.sleep(0.05)
             self.assertGreater(quotas['quota_generation'], prev_gen)
             self.assertIn('remaining_percent', quotas['providers']['qwen'])
+            self.assertNotIn('glm', quotas['providers'])
+            self.assertFalse(glm_marker.exists())
 
             child.stdin.close()
             self.assertTrue(self.response(child)['closed'])
@@ -1088,19 +1093,17 @@ threading.Thread.start = start_and_wait_for_cancellation
     def test_oversized_quota_frames_keep_other_providers_and_channel(self):
         fetchers = {
             'agy': 'fetch_agy_quota.py',
-            'glm': 'fetch_glm.sh',
             'codex': 'fetch_codex_quota.py',
             'claude': 'fetch_claude_quota.py',
             'qwen': 'fetch_qwen_quota.py',
         }
-        for qwen_size, omitted in ((61 * 1024, {'agy', 'glm'}), (8, {'agy'})):
+        for qwen_size, omitted in ((61 * 1024, {'agy', 'codex'}), (8, {'agy'})):
             with self.subTest(qwen_size=qwen_size), tempfile.TemporaryDirectory() as folder:
-                # AGY is smaller in raw UTF-8 than GLM but larger once JSON-encoded.
+                # AGY is smaller in raw UTF-8 than Codex but larger once JSON-encoded.
                 data = {
                     'agy': 'é' * (60 * 1024 // 2),
-                    'glm': '\\' * (61 * 1024 // 2),
-                    'codex': 'x' * (61 * 1024),
-                    'claude': 'y' * (61 * 1024),
+                    'codex': '\\' * (61 * 1024 // 2),
+                    'claude': '\\' * (60 * 1024 // 2),
                     'qwen': 'z' * qwen_size,
                 }
                 outputs = {
@@ -1309,7 +1312,7 @@ quota_worker = patch.object(channel.QuotaRefresher, '_loop').start()
                     time.sleep(0.01)
                 self.assertIsNone(quotas['providers']['qwen' if show_qwen else 'agy'])
                 # A present but failing script is never reported as missing.
-                self.assertEqual(quotas['missing_fetchers'], ['agy', 'glm', 'codex', 'claude'])
+                self.assertEqual(quotas['missing_fetchers'], ['agy', 'codex', 'claude'])
 
     def quotas_settled(self, child, show_qwen, request_id, settled, timeout=4):
         deadline = time.monotonic() + timeout
@@ -1330,8 +1333,7 @@ quota_worker = patch.object(channel.QuotaRefresher, '_loop').start()
             agy = 'print(' + repr(json.dumps({'accounts': []})) + ')\n'
             qwen = 'print(' + repr(json.dumps({'month': {'remaining_percent': 80}})) + ')\n'
             (Path(folder) / 'fetch_agy_quota.py').write_text(agy, encoding='utf-8')
-            # Present scripts that fail or hang keep their provider off the list.
-            (Path(folder) / 'fetch_codex_quota.py').write_text('raise SystemExit(1)\n', encoding='utf-8')
+            # A present script that hangs keeps its provider off the list.
             (Path(folder) / 'fetch_claude_quota.py').write_text('import time; time.sleep(60)\n', encoding='utf-8')
             (Path(folder) / 'fetch_qwen_quota.py').write_text(qwen, encoding='utf-8')
             child = self.start(
@@ -1347,9 +1349,9 @@ quota_worker = patch.object(channel.QuotaRefresher, '_loop').start()
             self.assertNotIn('missing_fetchers', self.response(child, timeout=2)['quotas'])
             quotas, request_id = self.quotas_settled(child, False, 1, lambda quotas: True)
             self.assertEqual(quotas['providers'], {
-                'agy': json.dumps({'accounts': []}) + '\n', 'glm': None, 'codex': None, 'claude': None,
+                'agy': json.dumps({'accounts': []}) + '\n', 'codex': None, 'claude': None,
             })
-            self.assertEqual(quotas['missing_fetchers'], ['glm'])
+            self.assertEqual(quotas['missing_fetchers'], ['codex'])
 
             # The same generation answers identical on every poll.
             again, request_id = self.quotas_settled(child, False, request_id, lambda quotas: True)
@@ -1359,7 +1361,7 @@ quota_worker = patch.object(channel.QuotaRefresher, '_loop').start()
             shown, _ = self.quotas_settled(
                 child, True, request_id, lambda quotas: 'qwen' in quotas['providers'])
             self.assertEqual(shown['providers']['qwen'], json.dumps({'month': {'remaining_percent': 80}}) + '\n')
-            self.assertEqual(shown['missing_fetchers'], ['glm'])
+            self.assertEqual(shown['missing_fetchers'], ['codex'])
             self.request(child, request_id + 100)
             self.assertEqual(self.response(child)['status'], {})
             child.stdin.close()
@@ -1374,16 +1376,16 @@ quota_worker = patch.object(channel.QuotaRefresher, '_loop').start()
                 f"os.environ['HERDR_NIGHT_WATCH_TOOLS'] = {folder!r}",
             )
             hidden, request_id = self.quotas_settled(child, False, 0, lambda quotas: True)
-            self.assertEqual(hidden['missing_fetchers'], ['glm', 'codex', 'claude'])
+            self.assertEqual(hidden['missing_fetchers'], ['codex', 'claude'])
             self.assertNotIn('qwen', hidden['providers'])
             shown, _ = self.quotas_settled(
                 child, True, request_id, lambda quotas: 'qwen' in quotas['providers'])
             self.assertIsNone(shown['providers']['qwen'])
-            self.assertEqual(shown['missing_fetchers'], ['glm', 'codex', 'claude', 'qwen'])
+            self.assertEqual(shown['missing_fetchers'], ['codex', 'claude', 'qwen'])
 
     def test_full_installation_omits_missing_fetchers(self):
         with tempfile.TemporaryDirectory() as folder:
-            for name in ('fetch_agy_quota.py', 'fetch_glm.sh', 'fetch_codex_quota.py',
+            for name in ('fetch_agy_quota.py', 'fetch_codex_quota.py',
                          'fetch_claude_quota.py', 'fetch_qwen_quota.py'):
                 script = Path(folder) / name
                 script.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
@@ -1394,7 +1396,7 @@ quota_worker = patch.object(channel.QuotaRefresher, '_loop').start()
             )
             quotas, _ = self.quotas_settled(child, True, 0, lambda quotas: True)
             self.assertEqual(quotas['providers'], {
-                'agy': None, 'glm': None, 'codex': None, 'claude': None, 'qwen': None,
+                'agy': None, 'codex': None, 'claude': None, 'qwen': None,
             })
             self.assertNotIn('missing_fetchers', quotas)
         self.assertEqual(

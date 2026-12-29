@@ -25,7 +25,6 @@ QUOTA_IDLE_PAUSE_SECONDS = 120.0
 QUOTA_MAX_STDOUT_BYTES = 64 * 1024
 QUOTA_FETCHER_TIMEOUTS = {
     "agy": 30.0,
-    "glm": 12.0,
     "codex": 18.0,
     "claude": 15.0,
     "qwen": 20.0,
@@ -117,7 +116,6 @@ def _resolve_fetcher_script(tools_dir: Path, filename: str) -> Path:
 def _quota_fetcher_specs(tools_dir: Path, show_qwen: bool) -> list[tuple[str, list[str], float]]:
     specs: list[tuple[str, list[str], float]] = [
         ("agy", [sys.executable, str(_resolve_fetcher_script(tools_dir, "fetch_agy_quota.py"))], QUOTA_FETCHER_TIMEOUTS["agy"]),
-        ("glm", [str(_resolve_fetcher_script(tools_dir, "fetch_glm.sh"))], QUOTA_FETCHER_TIMEOUTS["glm"]),
         ("codex", [sys.executable, str(_resolve_fetcher_script(tools_dir, "fetch_codex_quota.py"))], QUOTA_FETCHER_TIMEOUTS["codex"]),
         ("claude", [sys.executable, str(_resolve_fetcher_script(tools_dir, "fetch_claude_quota.py")), "--read"], QUOTA_FETCHER_TIMEOUTS["claude"]),
     ]
