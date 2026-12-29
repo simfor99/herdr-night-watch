@@ -1257,6 +1257,31 @@ def cmd_use(adapter: AgyAdapter, slot: str) -> str:
     return f"Aktives Konto gewechselt: {info['previous'] or '-'} -> {slot}."
 
 
+def cmd_prefer(adapter: AgyAdapter, slot: str | None) -> str:
+    """Setzt das bevorzugte Konto und wechselt sofort darauf; ohne Slot gilt wieder allein die Automatik."""
+    if slot is not None:
+        validate_slot(slot)
+    with switch_lock():
+        reg = load_registry()
+        block = provider_block(reg, adapter)
+        if slot is not None:
+            target = find_slot(block, slot)
+            if target is None:
+                raise CliError(f"Unbekannter Slot {slot}.", 4)
+            if target.get("state") != ACTIVE:
+                raise CliError(f"Slot {slot} ist nicht aktiv.", 4)
+            if block.get("active_account") != slot:
+                _switch_slot_locked(adapter, slot)
+                reg = load_registry()
+                block = provider_block(reg, adapter)
+        block["preferred_account"] = slot
+        save_registry(reg)
+        log_event("prefer", provider=adapter.name, slot=slot)
+    if slot is None:
+        return "Kein bevorzugtes Konto mehr, die Automatik wählt."
+    return f"Bevorzugtes Konto: {slot}. Es bleibt aktiv, solange es Guthaben hat."
+
+
 def _read_or_none(path: Path) -> bytes | None:
     try:
         return path.read_bytes()
@@ -4287,6 +4312,7 @@ def _evaluate_auto_switch_decision(
     quarantined_slots: set[str] | None = None,
     sibling_lanes: tuple[str, ...] = (),
     dispatcher_floors: dict[str, float] | None = None,
+    preferred_slot: str | None = None,
 ) -> dict[str, Any]:
     active_accounts = [a for a in accounts if isinstance(a, dict) and a.get("state") == ACTIVE]
     quarantined = quarantined_slots or set()
@@ -4393,6 +4419,16 @@ def _evaluate_auto_switch_decision(
             "target_weekly_pct": _weekly(target) if target is not None else None,
             "target_five_hour_pct": _five_hour(target) if target is not None else None,
         }
+
+    # Von Simon bevorzugtes Konto: bleibt aktiv, solange es Guthaben hat, und kommt danach von selbst zurück.
+    # Ist es leer, abgemeldet oder reaktiv gesperrt, gelten die normalen Regeln darunter.
+    preferred = next((a for a in active_accounts if a.get("id") == preferred_slot), None) if preferred_slot else None
+    if preferred is not None and preferred_slot not in quarantined:
+        if preferred is active_entry:
+            if not reactive_exhausted and not _drained(preferred):
+                return _result("stay_healthy")
+        elif _fefo_return_ready(preferred):
+            return _result("switch", target=preferred, trigger_reason="preferred_account")
 
     # Pfad A: Aktives Konto muss verlassen werden.
     if active_entry is None or _drained(active_entry) or reactive_exhausted:
@@ -6475,6 +6511,7 @@ def cmd_auto_switch(
             quarantined_slots=prelim_quarantined,
             sibling_lanes=sibling_lanes,
             dispatcher_floors=dispatcher_floors,
+            preferred_slot=phase1_block.get("preferred_account"),
         )
         if prelim["action"] != "stay_healthy":
             needs_live_probe = True
@@ -6594,6 +6631,7 @@ def cmd_auto_switch(
                     quarantined_slots=quarantined_slots,
                     sibling_lanes=sibling_lanes,
                     dispatcher_floors=dispatcher_floors,
+                    preferred_slot=block.get("preferred_account"),
                 )
                 trigger_reason = eval_res["trigger_reason"]
                 if eval_res["action"] != "switch":
@@ -6886,6 +6924,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("provider")
     p.add_argument("slot")
 
+    p = sub.add_parser("prefer", help="Konto bevorzugen, solange es Guthaben hat (ohne Slot: Automatik)")
+    p.add_argument("provider")
+    p.add_argument("slot", nargs="?")
+
     p = sub.add_parser("retire", help="Slot aus der Rotation nehmen")
     p.add_argument("provider")
     p.add_argument("slot")
@@ -6968,6 +7010,8 @@ def run(args: argparse.Namespace) -> str:
         return cmd_login(adapter, args.slot, args.label)
     if args.verb == "use":
         return cmd_use(adapter, args.slot)
+    if args.verb == "prefer":
+        return cmd_prefer(adapter, args.slot)
     if args.verb == "retire":
         return cmd_retire(adapter, args.slot, args.force)
     if args.verb == "heal":

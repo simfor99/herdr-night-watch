@@ -1172,3 +1172,58 @@ def test_only_real_limit_rows_are_read_for_a_lane(env):
     lanes = la.parse_usage_tsv(text)
     assert list(lanes) == ["gemini"]
     assert lanes["gemini"]["five_hour_pct"] == 40 and lanes["gemini"]["weekly_pct"] is None
+
+
+def _konto(slot, weekly, five_hour, reset, claude=100, auth="ok"):
+    return {
+        "id": slot, "state": "active", "auth_state": auth,
+        "lanes": {
+            "gemini": {"weekly_pct": weekly, "five_hour_pct": five_hour, "weekly_reset": reset},
+            "claude_gpt": {"weekly_pct": claude, "five_hour_pct": None, "weekly_reset": reset},
+        },
+    }
+
+
+def _wahl(aktiv, privat, business, **kw):
+    return la._evaluate_auto_switch_decision(
+        [_konto("acc1", *privat), _konto("acc3", *business)], aktiv, "gemini",
+        sibling_lanes=("claude_gpt",), **{"preferred_slot": "acc3", **kw},
+    )
+
+
+FRUEH, SPAET = "2027-01-03T12:00:00Z", "2027-01-05T03:00:00Z"
+
+
+def test_preferred_account_beats_earlier_expiry_and_empty_side_lane():
+    lage = ((92, 95, FRUEH), (65, 100, SPAET, 0))
+    # Ohne Vorliebe verlässt die Automatik das Konto sofort wieder.
+    assert _wahl("acc3", *lage, preferred_slot=None)["target_slot"] == "acc1"
+    assert _wahl("acc3", *lage)["action"] == "stay_healthy"
+    zurueck = _wahl("acc1", *lage)
+    assert (zurueck["target_slot"], zurueck["trigger_reason"]) == ("acc3", "preferred_account")
+
+
+@pytest.mark.parametrize("business", [(0, 80, SPAET), (60, 0, SPAET), (60, 80, SPAET, 100, "relogin_required")])
+def test_empty_or_logged_out_preferred_account_falls_back(business):
+    assert _wahl("acc3", (92, 95, FRUEH), business)["target_slot"] == "acc1"
+    assert _wahl("acc1", (92, 95, FRUEH), business)["action"] == "stay_healthy"
+
+
+def test_quota_message_or_quarantine_beats_preference():
+    lage = ((92, 95, FRUEH), (65, 100, SPAET))
+    assert _wahl("acc3", *lage, reactive_exhausted=True)["target_slot"] == "acc1"
+    assert _wahl("acc1", *lage, quarantined_slots={"acc3"})["action"] == "stay_healthy"
+
+
+def test_prefer_switches_stores_and_clears(env):
+    two_accounts_saved(env)
+    assert registry(env)["active_account"] == "acc2"
+    assert la.main(["prefer", "agy", "acc1"]) == 0
+    assert (registry(env)["active_account"], registry(env)["preferred_account"]) == ("acc1", "acc1")
+    assert "a@example.test" in live_token(env).read_text()
+    # Ein späterer Wechsel der Automatik vergisst die Vorliebe nicht.
+    assert la.main(["use", "agy", "acc2"]) == 0
+    assert registry(env)["preferred_account"] == "acc1"
+    assert la.main(["prefer", "agy", "acc9"]) == 4
+    assert la.main(["prefer", "agy"]) == 0
+    assert (registry(env)["active_account"], registry(env)["preferred_account"]) == ("acc2", None)
