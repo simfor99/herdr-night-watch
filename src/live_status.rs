@@ -1645,6 +1645,7 @@ struct LiveStatusApp {
     quota_rx: Receiver<QuotaSnapshot>,
     quota_tx: Sender<QuotaSnapshot>,
     quota_checking: bool,
+    quota_response_received: bool,
     last_quota_fetch: Option<Instant>,
     quota_open: bool,
     quota_docked: bool,
@@ -1881,6 +1882,7 @@ impl LiveStatusApp {
             quota_rx,
             quota_tx,
             quota_checking: false,
+            quota_response_received: false,
             last_quota_fetch: None,
             quota_open: window_settings::live_status_quota_open(),
             quota_docked: window_settings::live_status_quota_docked(),
@@ -2187,6 +2189,7 @@ impl LiveStatusApp {
     fn collect_quota(&mut self) {
         while let Ok(snapshot) = self.quota_rx.try_recv() {
             self.quota_checking = false;
+            self.quota_response_received = true;
             self.quota_snapshot = snapshot;
         }
     }
@@ -2879,6 +2882,7 @@ impl eframe::App for LiveStatusApp {
                     self.media_snapshot.as_ref(),
                     metrics_text_right,
                     &self.quota_snapshot,
+                    !self.quota_response_received,
                     self.quota_open,
                     self.language,
                     self.quota_show_glm,
@@ -6410,6 +6414,7 @@ fn media_info_row(
     media: Option<&MediaSnapshot>,
     metrics_text_right: f32,
     quota_snapshot: &QuotaSnapshot,
+    quota_loading: bool,
     quota_open: bool,
     language: Language,
     show_glm: bool,
@@ -6462,34 +6467,52 @@ fn media_info_row(
 
     // Micro-LED beacon based only on visible providers:
     let beacon_center = egui::pos2(quota_btn_rect.left() + 8.0, quota_btn_rect.center().y);
+    let is_visible_provider = |id: ProviderId| match id {
+        ProviderId::Glm => show_glm,
+        ProviderId::Agy => show_agi,
+        ProviderId::Codex => show_codex,
+        ProviderId::Claude => show_claude,
+        ProviderId::Qwen => show_qwen,
+    };
     let mut throttled_visible: Vec<&'static str> = quota_snapshot
         .providers
         .iter()
         .filter(|p| {
-            let visible = match p.id {
-                ProviderId::Glm => show_glm,
-                ProviderId::Agy => show_agi,
-                ProviderId::Codex => show_codex,
-                ProviderId::Claude => show_claude,
-                ProviderId::Qwen => show_qwen,
-            };
             // A depleted spare account of a multi-account provider is no alarm while the active account is healthy.
-            visible && p.provider_is_throttled() && p.multi_account_alarm_allowed(&quota_snapshot.providers)
+            is_visible_provider(p.id)
+                && p.provider_is_throttled()
+                && p.multi_account_alarm_allowed(&quota_snapshot.providers)
         })
         .map(|p| p.title)
         .collect();
     throttled_visible.dedup();
+    let has_visible_data = quota_snapshot.providers.iter().any(|p| {
+        if !is_visible_provider(p.id) {
+            return false;
+        }
+        let (five_hour_percent, five_hour_reset) = p.current_five_hour_window();
+        five_hour_percent.is_some()
+            || five_hour_reset.is_some()
+            || p.week_percent.is_some()
+            || p.week_reset.is_some()
+    });
 
     let has_visible_throttle = !throttled_visible.is_empty();
-    let beacon_color = if has_visible_throttle {
-        egui::Color32::from_rgb(248, 113, 113)
+    let (beacon_color, halo_color) = if has_visible_throttle {
+        (
+            egui::Color32::from_rgb(248, 113, 113),
+            egui::Color32::from_rgba_unmultiplied(248, 113, 113, 60),
+        )
+    } else if !has_visible_data {
+        (
+            egui::Color32::from_rgb(100, 116, 139),
+            egui::Color32::from_rgba_unmultiplied(100, 116, 139, 50),
+        )
     } else {
-        egui::Color32::from_rgb(74, 222, 128)
-    };
-    let halo_color = if has_visible_throttle {
-        egui::Color32::from_rgba_unmultiplied(248, 113, 113, 60)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(74, 222, 128, 45)
+        (
+            egui::Color32::from_rgb(74, 222, 128),
+            egui::Color32::from_rgba_unmultiplied(74, 222, 128, 45),
+        )
     };
     painter.circle_filled(beacon_center, 4.0, halo_color);
     painter.circle_filled(beacon_center, 2.2, beacon_color);
@@ -6513,6 +6536,16 @@ fn media_info_row(
             Language::German => format!("⚡ Limits: {count} Anbieter gedrosselt ({list})\nKlicken zum Ein-/Ausblenden"),
             Language::English => format!("⚡ Limits: {count} provider throttled ({list})\nClick to toggle"),
         }
+    } else if !has_visible_data && quota_loading {
+        language.text(
+            "⚡ Limits: Limits werden geladen …\nKlicken zum Ein-/Ausblenden",
+            "⚡ Limits: Loading limits …\nClick to toggle",
+        ).to_string()
+    } else if !has_visible_data {
+        language.text(
+            "⚡ Limits: Keine aktuellen Daten\nKlicken zum Ein-/Ausblenden",
+            "⚡ Limits: No current data\nClick to toggle",
+        ).to_string()
     } else {
         language.text(
             "⚡ Limits: Alle aktiven Anbieter im Rahmen\nKlicken zum Ein-/Ausblenden",
@@ -8180,7 +8213,7 @@ fn render_quota_satellite_window(app: &mut LiveStatusApp, ctx: &egui::Context) {
                         let multi_account = is_multi_account_card(&visible_providers, quota);
                         draw_provider_card(
                             painter, row_rect, quota, &forecast, language, card_color,
-                            card_minimized, multi_account,
+                            card_minimized, multi_account, !app.quota_response_received,
                         );
                         if app
                             .quota_drag
@@ -8300,7 +8333,7 @@ fn render_quota_satellite_window(app: &mut LiveStatusApp, ctx: &egui::Context) {
                             let ghost_multi = is_multi_account_card(&visible_providers, quota);
                             draw_provider_card(
                                 painter, ghost_rect, quota, &forecast, language, card_color,
-                                ghost_minimized, ghost_multi,
+                                ghost_minimized, ghost_multi, !app.quota_response_received,
                             );
                         }
                     }
@@ -8955,6 +8988,10 @@ fn draw_pool_limit_block(
     }
 }
 
+fn quota_loading_label(language: Language) -> &'static str {
+    language.text("Limits werden geladen …", "Loading limits …")
+}
+
 fn quota_unavailable_label(language: Language) -> &'static str {
     language.text("Keine aktuellen Daten", "No current data")
 }
@@ -8968,6 +9005,7 @@ fn draw_provider_card(
     provider_color: egui::Color32,
     minimized: bool,
     multi_account: bool,
+    quota_loading: bool,
 ) {
     // Card background
     painter.rect_filled(
@@ -9096,15 +9134,21 @@ fn draw_provider_card(
         }
     }
 
+    let (five_hour_percent, five_hour_reset) = quota.current_five_hour_window();
+    let has_5h = five_hour_percent.is_some() || five_hour_reset.is_some();
+    let has_wk = quota.week_percent.is_some() || quota.week_reset.is_some();
+    let has_measurement = has_5h || has_wk;
+
     let quota_status = quota
         .claude_quota_status
         .map(|status| status.label(language));
-    let (led_color, halo_color) = if is_replaced || quota_status.is_some() {
-        (
-            egui::Color32::from_rgb(100, 116, 139),
-            egui::Color32::from_rgba_unmultiplied(100, 116, 139, 50),
-        )
-    } else {
+    let (led_color, halo_color) =
+        if is_replaced || quota_status.is_some() || !has_measurement {
+            (
+                egui::Color32::from_rgb(100, 116, 139),
+                egui::Color32::from_rgba_unmultiplied(100, 116, 139, 50),
+            )
+        } else {
         let led_health = if quota.provider_is_throttled() {
             PacingHealth::Throttled
         } else {
@@ -9136,7 +9180,9 @@ fn draw_provider_card(
     if minimized {
         // Header-only row: name plus the reserve capacity / reset hint.
         let font = egui::FontId::monospace(9.0);
-        let meta_text = if let Some(status) = quota_status {
+        let meta_text = if quota_loading && !has_measurement {
+            Some(quota_loading_label(language).to_string())
+        } else if let Some(status) = quota_status {
             Some(status.to_string())
         } else if is_standby && !is_replaced {
             match (quota.week_percent, crate::quota_layout::minimized_reset(quota)) {
@@ -9198,10 +9244,6 @@ fn draw_provider_card(
     // Limit Blocks
     let inner_left = card_rect.left() + 10.0;
     let inner_w = card_rect.width() - 20.0;
-
-    let (five_hour_percent, five_hour_reset) = quota.current_five_hour_window();
-    let has_5h = five_hour_percent.is_some() || five_hour_reset.is_some();
-    let has_wk = quota.week_percent.is_some() || quota.week_reset.is_some();
 
     if has_5h && has_wk {
         let title_5h = if quota.id == ProviderId::Claude {
@@ -9318,7 +9360,11 @@ fn draw_provider_card(
             );
         }
     } else {
-        let empty_label = quota_status.unwrap_or_else(|| quota_unavailable_label(language));
+        let empty_label = if quota_loading {
+            quota_loading_label(language)
+        } else {
+            quota_status.unwrap_or_else(|| quota_unavailable_label(language))
+        };
         let none_galley = painter.layout_no_wrap(
             empty_label.into(),
             egui::FontId::monospace(11.0),
@@ -12012,6 +12058,14 @@ mod tests {
     #[test]
     fn missing_quota_data_is_not_described_as_unlimited() {
         assert_eq!(
+            quota_loading_label(Language::German),
+            "Limits werden geladen …"
+        );
+        assert_eq!(
+            quota_loading_label(Language::English),
+            "Loading limits …"
+        );
+        assert_eq!(
             quota_unavailable_label(Language::German),
             "Keine aktuellen Daten"
         );
@@ -12019,6 +12073,180 @@ mod tests {
             quota_unavailable_label(Language::English),
             "No current data"
         );
+    }
+
+    #[test]
+    fn cold_start_provider_cards_and_beacon_show_honest_loading_without_fake_numbers() {
+        let snapshot = QuotaSnapshot::measured_baseline();
+        let neutral_led = egui::Color32::from_rgb(100, 116, 139);
+        let green_card_led = egui::Color32::from_rgb(34, 197, 94);
+        let green_beacon = egui::Color32::from_rgb(74, 222, 128);
+        let empty_expanded = std::collections::HashSet::new();
+
+        for (language, expected_loading, expected_unavailable) in [
+            (Language::German, "Limits werden geladen …", "Keine aktuellen Daten"),
+            (Language::English, "Loading limits …", "No current data"),
+        ] {
+            for quota in &snapshot.providers {
+                let forecast = quota.pacing_forecast();
+                let card_h = provider_card_height(quota, false, &empty_expanded);
+                let card_rect = egui::Rect::from_min_size(
+                    egui::pos2(8.0, 38.0),
+                    egui::vec2(DESIGN_WIDTH - 16.0, card_h),
+                );
+                let render_card = |quota_loading: bool| {
+                    let context = egui::Context::default();
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(DESIGN_WIDTH, 200.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let output = context.run_ui(input, |ui| {
+                        draw_provider_card(
+                            ui.painter(),
+                            card_rect,
+                            quota,
+                            &forecast,
+                            language,
+                            egui::Color32::from_rgb(120, 160, 220),
+                            false,
+                            false,
+                            quota_loading,
+                        );
+                    });
+                    let texts: Vec<_> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) => Some((
+                                text.galley.text().to_owned(),
+                                text.visual_bounding_rect(),
+                            )),
+                            _ => None,
+                        })
+                        .collect();
+                    let circle_fills: Vec<egui::Color32> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Circle(circle) => Some(circle.fill),
+                            _ => None,
+                        })
+                        .collect();
+                    (texts, circle_fills)
+                };
+
+                let (loading_texts, loading_circles) = render_card(true);
+                let loading_strings: Vec<&str> =
+                    loading_texts.iter().map(|(text, _)| text.as_str()).collect();
+                assert!(
+                    loading_strings.contains(&expected_loading),
+                    "Cold-start card {:?} missing loading label for {language:?}: {loading_strings:?}",
+                    quota.id
+                );
+                for (text, bounds) in &loading_texts {
+                    assert!(
+                        !text.contains('%')
+                            && !text.contains("01.10.")
+                            && !text.contains("25.09.")
+                            && !text.contains("16:41")
+                            && !text.contains("17:53"),
+                        "Cold-start card {:?} rendered fabricated value {text:?}",
+                        quota.id
+                    );
+                    assert!(
+                        bounds.right() <= card_rect.right() + 0.01,
+                        "Cold-start card {:?} text overflowed card: {text:?}",
+                        quota.id
+                    );
+                }
+                assert!(
+                    loading_circles.contains(&neutral_led),
+                    "Cold-start card {:?} LED must be neutral slate",
+                    quota.id
+                );
+                assert!(
+                    !loading_circles.contains(&green_card_led),
+                    "Cold-start card {:?} LED must never be green without data",
+                    quota.id
+                );
+
+                let (unavailable_texts, unavailable_circles) = render_card(false);
+                let unavailable_strings: Vec<&str> = unavailable_texts
+                    .iter()
+                    .map(|(text, _)| text.as_str())
+                    .collect();
+                assert!(
+                    unavailable_strings.contains(&expected_unavailable),
+                    "Unavailable card {:?} missing fallback label for {language:?}: {unavailable_strings:?}",
+                    quota.id
+                );
+                assert!(
+                    unavailable_circles.contains(&neutral_led)
+                        && !unavailable_circles.contains(&green_card_led),
+                    "Unavailable card {:?} LED must stay neutral slate, not green",
+                    quota.id
+                );
+            }
+
+            let render_beacon = |snap: &QuotaSnapshot, quota_loading: bool| {
+                let context = egui::Context::default();
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(DESIGN_WIDTH, 40.0),
+                    )),
+                    ..Default::default()
+                };
+                let output = context.run_ui(input, |ui| {
+                    let _ = media_info_row(
+                        ui,
+                        None,
+                        0.0,
+                        snap,
+                        quota_loading,
+                        false,
+                        language,
+                        true,
+                        true,
+                        true,
+                        true,
+                        true,
+                    );
+                });
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Circle(circle) => Some(circle.fill),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            let loading_beacon = render_beacon(&snapshot, true);
+            assert!(
+                loading_beacon.contains(&neutral_led) && !loading_beacon.contains(&green_beacon),
+                "Cold-start quota beacon must be neutral slate, not green"
+            );
+
+            let empty_after_fetch_beacon = render_beacon(&snapshot, false);
+            assert!(
+                empty_after_fetch_beacon.contains(&neutral_led)
+                    && !empty_after_fetch_beacon.contains(&green_beacon),
+                "Quota beacon without measurements must stay neutral slate, not green"
+            );
+
+            let mut measured = QuotaSnapshot::measured_baseline();
+            measured.providers[0].week_percent = Some(80);
+            let measured_beacon = render_beacon(&measured, false);
+            assert!(
+                measured_beacon.contains(&green_beacon),
+                "Measured healthy quota beacon must turn green"
+            );
+        }
     }
 
     #[test]

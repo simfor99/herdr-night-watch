@@ -2482,26 +2482,18 @@ impl Default for QuotaSnapshot {
 }
 
 impl QuotaSnapshot {
-    /// Initial display until live provider data is available.
+    /// Initial empty snapshot until live provider data is available.
     pub fn measured_baseline() -> Self {
         let providers = vec![
-            ProviderQuota::new(
-                ProviderId::Glm,
-                "GLM",
-                "Z.ai",
-                Some(76),
-                Some("16:41".into()),
-                Some(75),
-                Some("01.10.".into()),
-            ),
+            ProviderQuota::new(ProviderId::Glm, "GLM", "Z.ai", None, None, None, None),
             ProviderQuota::new(
                 ProviderId::Agy,
                 "AGY",
                 "Antigravity",
-                Some(98),
-                Some("17:53".into()),
-                Some(100),
-                Some("25.09. (12:53)".into()),
+                None,
+                None,
+                None,
+                None,
             ),
             ProviderQuota::new(ProviderId::Codex, "Codex", "OpenAI", None, None, None, None),
             ProviderQuota::new(
@@ -2519,7 +2511,7 @@ impl QuotaSnapshot {
         Self {
             providers,
             has_throttle,
-            last_updated: Some(Instant::now()),
+            last_updated: None,
             #[cfg(any(windows, test))]
             channel_sample: None,
         }
@@ -4088,9 +4080,18 @@ mod tests {
         assert!(!qwen.is_throttled);
 
         let glm = snapshot.get(ProviderId::Glm).expect("GLM present");
-        assert_eq!(glm.five_hour_percent, Some(76));
-        assert_eq!(glm.week_percent, Some(75));
+        assert_eq!(glm.five_hour_percent, None);
+        assert_eq!(glm.five_hour_reset, None);
+        assert_eq!(glm.week_percent, None);
+        assert_eq!(glm.week_reset, None);
         assert!(!glm.is_throttled);
+
+        let agy = snapshot.get(ProviderId::Agy).expect("AGY present");
+        assert_eq!(agy.five_hour_percent, None);
+        assert_eq!(agy.five_hour_reset, None);
+        assert_eq!(agy.week_percent, None);
+        assert_eq!(agy.week_reset, None);
+        assert!(!agy.is_throttled);
 
         let codex = snapshot.get(ProviderId::Codex).expect("Codex present");
         assert_eq!(codex.week_percent, None);
@@ -4110,6 +4111,37 @@ mod tests {
             claude_fc.localized_summary_text(Language::German),
             "Telemetrie ausstehend"
         );
+    }
+
+    #[test]
+    fn cold_start_snapshot_has_no_fabricated_provider_numbers() {
+        let snapshot = QuotaSnapshot::default();
+        assert_eq!(snapshot.providers.len(), PROVIDER_COUNT);
+        assert_eq!(snapshot.last_updated, None);
+        assert!(!snapshot.has_throttle);
+        for provider in &snapshot.providers {
+            assert_eq!(
+                provider.five_hour_percent, None,
+                "{:?} must not start with fabricated 5h percent",
+                provider.id
+            );
+            assert_eq!(
+                provider.five_hour_reset, None,
+                "{:?} must not start with fabricated 5h reset",
+                provider.id
+            );
+            assert_eq!(
+                provider.week_percent, None,
+                "{:?} must not start with fabricated week percent",
+                provider.id
+            );
+            assert_eq!(
+                provider.week_reset, None,
+                "{:?} must not start with fabricated week reset",
+                provider.id
+            );
+            assert!(!provider.is_throttled);
+        }
     }
 
     #[test]
@@ -7589,6 +7621,10 @@ mod track56_pool_pacing_tests {
             "missing_fetchers": [42, null, {"name": "codex"}, "unknown", "codex", "codex", "glm"],
             "providers": {"codex": "", "glm": " "}
         });
+        update_snapshot_with_glm_json(
+            &mut snapshot,
+            r#"{"data":{"limits":[{"type":"TIME_LIMIT","percentage":25}]}}"#,
+        );
         let mut started = Vec::new();
         assert_eq!(
             refresh_with_channel_generation(
@@ -7727,6 +7763,14 @@ mod track56_pool_pacing_tests {
         let mut snapshot = QuotaSnapshot::measured_baseline();
         apply_codex_fetch_output(&mut snapshot, Some(CODEX_CHANNEL_JSON));
         apply_claude_fetch_output(&mut snapshot, Some(CLAUDE_CHANNEL_JSON));
+        update_snapshot_with_agy_json(
+            &mut snapshot,
+            r#"{"version":1,"active_account":null,"pooled_count":1,"pool_next_refill_epoch":null,"accounts":[{"id":null,"label":null,"email":null,"is_active":true,"auth_state":"ok","five_hour_pct":98,"five_hour_reset":null,"week_pct":100,"week_reset":"2026-12-02T11:12:28Z"}]}"#,
+        );
+        update_snapshot_with_glm_json(
+            &mut snapshot,
+            r#"{"data":{"limits":[{"type":"TIME_LIMIT","percentage":25}]}}"#,
+        );
         let measured_at = snapshot.last_updated;
         let payload = serde_json::json!({
             "pending": false,
