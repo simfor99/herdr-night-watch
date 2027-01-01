@@ -60,6 +60,8 @@ FLOOR_PCT = 15
 FEFO_FIVE_HOUR_MIN_PCT = 10
 DRAIN_ZERO_THRESHOLD_PCT = 2
 FEFO_RETURN_FIVE_HOUR_MIN_PCT = 20
+RESERVE_SWITCH_BUFFER_PCT = 2
+RESERVE_RETURN_HYSTERESIS_PCT = 5
 AUTO_SWITCH_WALLCLOCK_BUDGET_S = 120.0
 AUTO_SWITCH_STALE_CACHE_MAX_AGE_S = 120.0
 LOW_QUOTA_LIVE_PROBE_PCT = 15
@@ -78,6 +80,11 @@ EMERGENCY_TRIGGER_REASONS = frozenset({
     "active_slot_missing",
 })
 DEFAULT_MODEL_CATALOG_FILE = "~/.codex/config/model-catalog.json"
+DEFAULT_DISPATCH_SETTINGS_FILE = "~/.local/state/mothr/settings.json"
+DISPATCH_PROVIDER_LANE_MAP = {
+    "agy": "gemini",
+    "agy_claude": "claude_gpt",
+}
 AUTO_SWITCH_BOUNCE_LOCK_FILE = "auto-switch-bounce.lock"
 BLOCKED_STALE_FILE = "blocked-stale.json"
 BLOCKED_STALE_SCHEMA = "llm-account-blocked-stale-v1"
@@ -4250,50 +4257,158 @@ def model_catalog_file() -> Path:
     return Path(os.environ.get("LLM_ACCOUNT_MODEL_CATALOG_FILE") or DEFAULT_MODEL_CATALOG_FILE).expanduser()
 
 
+def dispatch_settings_file() -> Path | None:
+    """Pfad zur Dispatcher-Einstellung (`DISPATCH_ROUTING_SETTINGS_FILE` oder Standard).
+
+    Ist die Umgebungsvariable gesetzt, aber leer, enthält NUL oder ist nicht absolut, wird
+    fail-safe `None` geliefert (Rückfall auf Katalog statt stiller Zugriff auf Live-Datei).
+    """
+    if "DISPATCH_ROUTING_SETTINGS_FILE" in os.environ:
+        raw = os.environ["DISPATCH_ROUTING_SETTINGS_FILE"]
+        if not raw or "\x00" in raw:
+            return None
+        p = Path(raw)
+        if not p.is_absolute():
+            return None
+        return p
+    return Path(DEFAULT_DISPATCH_SETTINGS_FILE).expanduser()
+
+
+def _read_config_json_safe(path: Path | None) -> dict[str, Any] | None:
+    """Liest Konfigurations-JSON strikt ohne Symlink, Symlink-Elternordner oder FIFO-Blockade."""
+    if path is None:
+        return None
+    try:
+        if path.parent.is_symlink():
+            return None
+    except (OSError, ValueError):
+        return None
+    return _read_json_nofollow(path)
+
+
+def _has_alternative_above_threshold(
+    accounts: list[dict[str, Any]],
+    active_slot: str | None,
+    lane: str,
+    threshold: float,
+    quarantined_slots: set[str] | None = None,
+) -> bool:
+    """Prüft, ob ein anderer aktiver, ungesperrter Slot strikt über `threshold` auf beiden Achsen liegt."""
+    quarantined = quarantined_slots or set()
+    for acc in accounts:
+        if not isinstance(acc, dict) or acc.get("state") != ACTIVE or acc.get("auth_state") != AUTH_OK:
+            continue
+        slot_id = acc.get("id")
+        if not isinstance(slot_id, str) or not slot_id or slot_id == active_slot or slot_id in quarantined:
+            continue
+        lanes = acc.get("lanes")
+        lane_data = lanes.get(lane) if isinstance(lanes, dict) else None
+        if not isinstance(lane_data, dict):
+            continue
+        w = lane_data.get("weekly_pct")
+        if not isinstance(w, (int, float)) or isinstance(w, bool) or not math.isfinite(w):
+            continue
+        h = _effective_five_hour_pct(lane_data)
+        if h is None:
+            continue
+        if w > threshold and h > threshold:
+            return True
+    return False
+
+
+def _lane_switch_thresholds(
+    dispatcher_floors: dict[str, float] | None,
+    lane: str,
+) -> tuple[float, float, float, float]:
+    """Liefert `(primary_floor, switch_threshold, return_weekly_min, return_five_hour_min)`."""
+    floors_map = dispatcher_floors or {}
+    primary_floor = float(floors_map.get(lane, 0.0) or 0.0)
+    if not math.isfinite(primary_floor) or primary_floor < 0.0:
+        primary_floor = 0.0
+    if primary_floor > 0.0:
+        switch_threshold = max(
+            float(DRAIN_ZERO_THRESHOLD_PCT),
+            primary_floor + float(RESERVE_SWITCH_BUFFER_PCT),
+        )
+        return_weekly_min = switch_threshold + float(RESERVE_RETURN_HYSTERESIS_PCT)
+        return_five_hour_min = max(
+            float(FEFO_RETURN_FIVE_HOUR_MIN_PCT),
+            switch_threshold + float(RESERVE_RETURN_HYSTERESIS_PCT),
+        )
+    else:
+        switch_threshold = float(DRAIN_ZERO_THRESHOLD_PCT)
+        return_weekly_min = switch_threshold
+        return_five_hour_min = float(FEFO_RETURN_FIVE_HOUR_MIN_PCT)
+    return primary_floor, switch_threshold, return_weekly_min, return_five_hour_min
+
+
 def _load_dispatcher_lane_floors(
     provider_name: str,
     lanes: tuple[str, ...],
     *,
     catalog_path: Path | None = None,
+    settings_path: Path | None = None,
 ) -> dict[str, float]:
-    """Liest Dispatcher-Reserve-Floors je Lane aus `model-catalog.json` (fail-safe `{}` bei Fehler).
+    """Liest Dispatcher-Reserve-Floors je Lane aus `settings.json` und `model-catalog.json` (max gilt).
 
     Sichert die Anti-Deadlock-Invariante `switch_threshold >= dispatcher_reserve_floor`, damit
-    `auto-switch` nie unterhalb des Dispatcher-Reserve-Floors auf `0 %` wartet.
+    `auto-switch` nie unterhalb des Dispatcher-Reserve-Floors auf `0 %` wartet. Ungültige oder
+    unlesbare Einstellungen fallen fail-safe auf den Katalogwert zurück.
     """
-    path = catalog_path if catalog_path is not None else model_catalog_file()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError):
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-    profiles = raw.get("profiles")
-    dispatcher = profiles.get("dispatcher") if isinstance(profiles, dict) else None
-    floors_raw = dispatcher.get("floors") if isinstance(dispatcher, dict) else None
-    if not isinstance(floors_raw, dict):
-        return {}
     prov = (provider_name or "").strip().lower()
     if not prov:
         return {}
     lane_set = set(lanes)
     result: dict[str, float] = {}
-    for key, cfg in floors_raw.items():
-        if not isinstance(cfg, dict):
-            continue
-        k = str(key or "").strip().lower()
-        if k != prov and not k.startswith(f"{prov}_"):
-            continue
-        raw_min = cfg.get("min_percent")
-        if not isinstance(raw_min, (int, float)) or isinstance(raw_min, bool) or not math.isfinite(raw_min):
-            continue
-        pct = max(0.0, min(100.0, float(raw_min)))
-        scope = str(cfg.get("scope") or "").strip().lower()
-        if scope in lane_set:
-            result[scope] = max(result.get(scope, 0.0), pct)
-        elif scope == "all_models" and k == prov:
-            for ln in lanes:
-                result[ln] = max(result.get(ln, 0.0), pct)
+
+    c_path = catalog_path if catalog_path is not None else model_catalog_file()
+    raw = _read_config_json_safe(c_path)
+    if raw is not None:
+        profiles = raw.get("profiles")
+        dispatcher = profiles.get("dispatcher") if isinstance(profiles, dict) else None
+        floors_raw = dispatcher.get("floors") if isinstance(dispatcher, dict) else None
+        if isinstance(floors_raw, dict):
+            for key, cfg in floors_raw.items():
+                if not isinstance(cfg, dict):
+                    continue
+                k = str(key or "").strip().lower()
+                if k != prov and not k.startswith(f"{prov}_"):
+                    continue
+                raw_min = cfg.get("min_percent")
+                if not isinstance(raw_min, (int, float)) or isinstance(raw_min, bool) or not math.isfinite(raw_min):
+                    continue
+                pct = max(0.0, min(100.0, float(raw_min)))
+                scope = str(cfg.get("scope") or "").strip().lower()
+                if scope in lane_set:
+                    result[scope] = max(result.get(scope, 0.0), pct)
+                elif scope == "all_models" and k == prov:
+                    for ln in lanes:
+                        result[ln] = max(result.get(ln, 0.0), pct)
+
+    s_path = settings_path if settings_path is not None else dispatch_settings_file()
+    settings_raw = _read_config_json_safe(s_path)
+    if settings_raw is not None:
+        providers_raw = settings_raw.get("providers")
+        if isinstance(providers_raw, dict):
+            for key, cfg in providers_raw.items():
+                if not isinstance(cfg, dict):
+                    continue
+                k = str(key or "").strip().lower()
+                if k != prov and not k.startswith(f"{prov}_"):
+                    continue
+                lane = DISPATCH_PROVIDER_LANE_MAP.get(k)
+                if lane not in lane_set:
+                    continue
+                raw_reserve = cfg.get("reservePercent")
+                if (
+                    not isinstance(raw_reserve, (int, float))
+                    or isinstance(raw_reserve, bool)
+                    or not math.isfinite(raw_reserve)
+                ):
+                    continue
+                if raw_reserve < 0.0 or raw_reserve > 100.0:
+                    continue
+                result[lane] = max(result.get(lane, 0.0), float(raw_reserve))
     return result
 
 
@@ -4317,10 +4432,9 @@ def _evaluate_auto_switch_decision(
     active_accounts = [a for a in accounts if isinstance(a, dict) and a.get("state") == ACTIVE]
     quarantined = quarantined_slots or set()
     floors_map = dispatcher_floors or {}
-    primary_floor = float(floors_map.get(lane, 0.0) or 0.0)
-    if not math.isfinite(primary_floor) or primary_floor < 0.0:
-        primary_floor = 0.0
-    primary_switch_threshold = max(float(DRAIN_ZERO_THRESHOLD_PCT), primary_floor)
+    primary_floor, primary_switch_threshold, return_weekly_min, return_five_hour_min = _lane_switch_thresholds(
+        floors_map, lane
+    )
     extra_lanes = tuple(sibling for sibling in sibling_lanes if sibling and sibling != lane)
 
     def _lane_data(acc: dict[str, Any], lane_name: str) -> dict[str, Any]:
@@ -4366,8 +4480,18 @@ def _evaluate_auto_switch_decision(
     def _reserve_healthy(acc: dict[str, Any]) -> bool:
         if not _ok(acc):
             return False
-        healthy_weekly_min = max(float(FLOOR_PCT), primary_switch_threshold)
-        return _weekly(acc) >= healthy_weekly_min and _five_hour(acc) >= FEFO_FIVE_HOUR_MIN_PCT  # type: ignore[operator]
+        healthy_weekly_min = max(float(FLOOR_PCT), return_weekly_min)
+        healthy_five_hour_min = (
+            return_five_hour_min if primary_floor > 0.0 else float(FEFO_FIVE_HOUR_MIN_PCT)
+        )
+        w = _weekly(acc)
+        h = _five_hour(acc)
+        return (
+            w > primary_switch_threshold
+            and w >= healthy_weekly_min
+            and h > primary_switch_threshold
+            and h >= healthy_five_hour_min
+        )  # type: ignore[operator]
 
     def _sub_lane_exhausted(acc: dict[str, Any], sub_lane: str) -> bool:
         if acc.get("auth_state") != AUTH_OK:
@@ -4397,7 +4521,10 @@ def _evaluate_auto_switch_decision(
     def _fefo_return_ready(acc: dict[str, Any]) -> bool:
         if not _ok(acc):
             return False
-        return _weekly(acc) > primary_switch_threshold and _five_hour(acc) >= FEFO_RETURN_FIVE_HOUR_MIN_PCT  # type: ignore[operator]
+        w = _weekly(acc)
+        h = _five_hour(acc)
+        weekly_ok = w >= return_weekly_min if primary_floor > 0.0 else w > primary_switch_threshold  # type: ignore[operator]
+        return weekly_ok and h >= return_five_hour_min  # type: ignore[operator]
 
     active_entry = next((a for a in active_accounts if a.get("id") == active_slot), None)
     active_w = _weekly(active_entry) if active_entry is not None else None
@@ -4468,6 +4595,28 @@ def _evaluate_auto_switch_decision(
             )
             return _result("switch", target=best, trigger_reason=trigger)
 
+        def _pick_fallback(candidates: list[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
+            with_min_5h = [(idx, a) for idx, a in candidates if (_five_hour(a) or 0) >= FEFO_FIVE_HOUR_MIN_PCT]
+            if with_min_5h:
+                _, chosen = min(
+                    with_min_5h,
+                    key=lambda item: (
+                        _reset(item[1]) if _reset(item[1]) is not None else float("inf"),
+                        -(_five_hour(item[1]) or 0),
+                        item[0],
+                    ),
+                )
+                return chosen
+            _, chosen = min(
+                candidates,
+                key=lambda item: (
+                    -(_five_hour(item[1]) or 0),
+                    _reset(item[1]) if _reset(item[1]) is not None else float("inf"),
+                    item[0],
+                ),
+            )
+            return chosen
+
         tier2 = [
             (idx, a)
             for idx, a in preferred_others
@@ -4479,37 +4628,41 @@ def _evaluate_auto_switch_decision(
                 for idx, a in others
                 if (_weekly(a) or 0) > primary_switch_threshold and (_five_hour(a) or 0) > primary_switch_threshold
             ]
+        active_hard_drained = (
+            active_entry is None
+            or not _ok(active_entry)
+            or (active_w or 0) <= DRAIN_ZERO_THRESHOLD_PCT
+            or (active_h or 0) <= DRAIN_ZERO_THRESHOLD_PCT
+        )
         if not tier2:
+            # Notfallstufe (E3): Ist das aktive Konto wirklich leer (<= 2 % auf einer Achse),
+            # fehlend oder abgemeldet, darf es auf ein nutzbares Reservekonto (> 2 %) wechseln,
+            # statt zwischen totem Konto und Reserve-Puffer zu blockieren.
+            if active_hard_drained and primary_switch_threshold > float(DRAIN_ZERO_THRESHOLD_PCT):
+                tier3 = [
+                    (idx, a)
+                    for idx, a in preferred_others
+                    if (_weekly(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT and (_five_hour(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT
+                ]
+                if not tier3 and allow_quarantined_fallback and non_q_others:
+                    tier3 = [
+                        (idx, a)
+                        for idx, a in others
+                        if (_weekly(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT
+                        and (_five_hour(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT
+                    ]
+                if tier3:
+                    return _result("switch", target=_pick_fallback(tier3), trigger_reason=trigger)
             return _result("all_slots_exhausted", trigger_reason=trigger)
 
         active_must_leave = (
-            active_entry is None
-            or not _ok(active_entry)
+            active_hard_drained
             or (active_w or 0) <= primary_switch_threshold
             or (active_h or 0) <= primary_switch_threshold
             or reactive_exhausted
         )
         if active_must_leave:
-            with_min_5h = [(idx, a) for idx, a in tier2 if (_five_hour(a) or 0) >= FEFO_FIVE_HOUR_MIN_PCT]
-            if with_min_5h:
-                _, best = min(
-                    with_min_5h,
-                    key=lambda item: (
-                        _reset(item[1]) if _reset(item[1]) is not None else float("inf"),
-                        -(_five_hour(item[1]) or 0),
-                        item[0],
-                    ),
-                )
-            else:
-                _, best = min(
-                    tier2,
-                    key=lambda item: (
-                        -(_five_hour(item[1]) or 0),
-                        _reset(item[1]) if _reset(item[1]) is not None else float("inf"),
-                        item[0],
-                    ),
-                )
-            return _result("switch", target=best, trigger_reason=trigger)
+            return _result("switch", target=_pick_fallback(tier2), trigger_reason=trigger)
 
         # Kein besserer Slot im Drain-Pfad: die FEFO-Rückwechselregeln (Pfad B) tragen die Hysterese
         # über ihr 18-Punkte-Band (Rückkehr erst ab 20 %, Drain-Schwelle bei 2 %).
@@ -5885,10 +6038,7 @@ def _run_autoswitch_phase3_bounces(
                         adapter.primary_lane,
                     )
                     floors_p3 = _load_dispatcher_lane_floors(adapter.name, adapter.lanes)
-                    p_floor = float(floors_p3.get(adapter.primary_lane, 0.0) or 0.0)
-                    if not math.isfinite(p_floor) or p_floor < 0.0:
-                        p_floor = 0.0
-                    primary_thresh = max(float(DRAIN_ZERO_THRESHOLD_PCT), p_floor)
+                    _, primary_thresh, _, _ = _lane_switch_thresholds(floors_p3, adapter.primary_lane)
                     tok_ok = not disk_token_blockers(adapter, reason="quota_reached")
                     daemon_policy = _load_daemon_policy()
                     if daemon_policy is None:
@@ -5904,6 +6054,29 @@ def _run_autoswitch_phase3_bounces(
                             quota_max_age_s=QUOTA_MAX_AGE_S,
                             disk_token_healthy=tok_ok,
                         )
+                        if (
+                            not eff_healthy_target
+                            and _h_reason == "target_quota_at_or_below_threshold"
+                            and primary_thresh > float(DRAIN_ZERO_THRESHOLD_PCT)
+                            and isinstance(q_accounts, list)
+                            and not _has_alternative_above_threshold(
+                                q_accounts,
+                                reg_block_p3.get("active_account"),
+                                adapter.primary_lane,
+                                primary_thresh,
+                                quarantined_p3,
+                            )
+                        ):
+                            eff_healthy_target, _h_reason = daemon_policy.has_healthy_target_account(
+                                reg_block_p3,
+                                quotas_snap_p3,
+                                provider_name=adapter.name,
+                                primary_lane=adapter.primary_lane,
+                                primary_switch_threshold=float(DRAIN_ZERO_THRESHOLD_PCT),
+                                quarantined_slots=quarantined_p3,
+                                quota_max_age_s=QUOTA_MAX_AGE_S,
+                                disk_token_healthy=tok_ok,
+                            )
                 except Exception:
                     eff_healthy_target = False
         stale_pane_pids = {
@@ -6515,18 +6688,22 @@ def cmd_auto_switch(
         )
         if prelim["action"] != "stay_healthy":
             needs_live_probe = True
-        elif cache_age > LOW_QUOTA_MAX_CACHE_AGE_S and (
-            (prelim.get("active_five_hour_pct") is not None and prelim["active_five_hour_pct"] <= LOW_QUOTA_LIVE_PROBE_PCT)
-            or (prelim.get("active_weekly_pct") is not None and prelim["active_weekly_pct"] <= LOW_WEEKLY_LIVE_PROBE_PCT)
-            or any(
-                (sw is not None and sw <= LOW_WEEKLY_LIVE_PROBE_PCT)
-                or (sh is not None and sh <= LOW_QUOTA_LIVE_PROBE_PCT)
-                for sl in sibling_lanes
-                for sw, sh in (_active_lane_pcts(cached_accounts, phase1_block.get("active_account"), sl),)
-            )
-        ):
-            needs_live_probe = True
-        elif not no_bounce and cache_age > AUTO_SWITCH_STALE_CACHE_MAX_AGE_S:
+        elif cache_age > LOW_QUOTA_MAX_CACHE_AGE_S:
+            _, prelim_switch, _, _ = _lane_switch_thresholds(dispatcher_floors, adapter.primary_lane)
+            low_weekly_probe = max(float(LOW_WEEKLY_LIVE_PROBE_PCT), prelim_switch + 2.0)
+            low_5h_probe = max(float(LOW_QUOTA_LIVE_PROBE_PCT), prelim_switch + 2.0)
+            if (
+                (prelim.get("active_five_hour_pct") is not None and prelim["active_five_hour_pct"] <= low_5h_probe)
+                or (prelim.get("active_weekly_pct") is not None and prelim["active_weekly_pct"] <= low_weekly_probe)
+                or any(
+                    (sw is not None and sw <= LOW_WEEKLY_LIVE_PROBE_PCT)
+                    or (sh is not None and sh <= LOW_QUOTA_LIVE_PROBE_PCT)
+                    for sl in sibling_lanes
+                    for sw, sh in (_active_lane_pcts(cached_accounts, phase1_block.get("active_account"), sl),)
+                )
+            ):
+                needs_live_probe = True
+        if not needs_live_probe and not no_bounce and cache_age > AUTO_SWITCH_STALE_CACHE_MAX_AGE_S:
             if find_stale_panes(proc_root(), phase1_block.get("switch_epoch")):
                 needs_live_probe = True
 
