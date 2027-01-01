@@ -4286,6 +4286,36 @@ def _read_config_json_safe(path: Path | None) -> dict[str, Any] | None:
     return _read_json_nofollow(path)
 
 
+def _has_alternative_above_threshold(
+    accounts: list[dict[str, Any]],
+    active_slot: str | None,
+    lane: str,
+    threshold: float,
+    quarantined_slots: set[str] | None = None,
+) -> bool:
+    """Prüft, ob ein anderer aktiver, ungesperrter Slot strikt über `threshold` auf beiden Achsen liegt."""
+    quarantined = quarantined_slots or set()
+    for acc in accounts:
+        if not isinstance(acc, dict) or acc.get("state") != ACTIVE or acc.get("auth_state") != AUTH_OK:
+            continue
+        slot_id = acc.get("id")
+        if not isinstance(slot_id, str) or not slot_id or slot_id == active_slot or slot_id in quarantined:
+            continue
+        lanes = acc.get("lanes")
+        lane_data = lanes.get(lane) if isinstance(lanes, dict) else None
+        if not isinstance(lane_data, dict):
+            continue
+        w = lane_data.get("weekly_pct")
+        if not isinstance(w, (int, float)) or isinstance(w, bool) or not math.isfinite(w):
+            continue
+        h = _effective_five_hour_pct(lane_data)
+        if h is None:
+            continue
+        if w > threshold and h > threshold:
+            return True
+    return False
+
+
 def _lane_switch_thresholds(
     dispatcher_floors: dict[str, float] | None,
     lane: str,
@@ -4565,6 +4595,28 @@ def _evaluate_auto_switch_decision(
             )
             return _result("switch", target=best, trigger_reason=trigger)
 
+        def _pick_fallback(candidates: list[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
+            with_min_5h = [(idx, a) for idx, a in candidates if (_five_hour(a) or 0) >= FEFO_FIVE_HOUR_MIN_PCT]
+            if with_min_5h:
+                _, chosen = min(
+                    with_min_5h,
+                    key=lambda item: (
+                        _reset(item[1]) if _reset(item[1]) is not None else float("inf"),
+                        -(_five_hour(item[1]) or 0),
+                        item[0],
+                    ),
+                )
+                return chosen
+            _, chosen = min(
+                candidates,
+                key=lambda item: (
+                    -(_five_hour(item[1]) or 0),
+                    _reset(item[1]) if _reset(item[1]) is not None else float("inf"),
+                    item[0],
+                ),
+            )
+            return chosen
+
         tier2 = [
             (idx, a)
             for idx, a in preferred_others
@@ -4576,37 +4628,41 @@ def _evaluate_auto_switch_decision(
                 for idx, a in others
                 if (_weekly(a) or 0) > primary_switch_threshold and (_five_hour(a) or 0) > primary_switch_threshold
             ]
+        active_hard_drained = (
+            active_entry is None
+            or not _ok(active_entry)
+            or (active_w or 0) <= DRAIN_ZERO_THRESHOLD_PCT
+            or (active_h or 0) <= DRAIN_ZERO_THRESHOLD_PCT
+        )
         if not tier2:
+            # Notfallstufe (E3): Ist das aktive Konto wirklich leer (<= 2 % auf einer Achse),
+            # fehlend oder abgemeldet, darf es auf ein nutzbares Reservekonto (> 2 %) wechseln,
+            # statt zwischen totem Konto und Reserve-Puffer zu blockieren.
+            if active_hard_drained and primary_switch_threshold > float(DRAIN_ZERO_THRESHOLD_PCT):
+                tier3 = [
+                    (idx, a)
+                    for idx, a in preferred_others
+                    if (_weekly(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT and (_five_hour(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT
+                ]
+                if not tier3 and allow_quarantined_fallback and non_q_others:
+                    tier3 = [
+                        (idx, a)
+                        for idx, a in others
+                        if (_weekly(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT
+                        and (_five_hour(a) or 0) > DRAIN_ZERO_THRESHOLD_PCT
+                    ]
+                if tier3:
+                    return _result("switch", target=_pick_fallback(tier3), trigger_reason=trigger)
             return _result("all_slots_exhausted", trigger_reason=trigger)
 
         active_must_leave = (
-            active_entry is None
-            or not _ok(active_entry)
+            active_hard_drained
             or (active_w or 0) <= primary_switch_threshold
             or (active_h or 0) <= primary_switch_threshold
             or reactive_exhausted
         )
         if active_must_leave:
-            with_min_5h = [(idx, a) for idx, a in tier2 if (_five_hour(a) or 0) >= FEFO_FIVE_HOUR_MIN_PCT]
-            if with_min_5h:
-                _, best = min(
-                    with_min_5h,
-                    key=lambda item: (
-                        _reset(item[1]) if _reset(item[1]) is not None else float("inf"),
-                        -(_five_hour(item[1]) or 0),
-                        item[0],
-                    ),
-                )
-            else:
-                _, best = min(
-                    tier2,
-                    key=lambda item: (
-                        -(_five_hour(item[1]) or 0),
-                        _reset(item[1]) if _reset(item[1]) is not None else float("inf"),
-                        item[0],
-                    ),
-                )
-            return _result("switch", target=best, trigger_reason=trigger)
+            return _result("switch", target=_pick_fallback(tier2), trigger_reason=trigger)
 
         # Kein besserer Slot im Drain-Pfad: die FEFO-Rückwechselregeln (Pfad B) tragen die Hysterese
         # über ihr 18-Punkte-Band (Rückkehr erst ab 20 %, Drain-Schwelle bei 2 %).
@@ -5998,6 +6054,29 @@ def _run_autoswitch_phase3_bounces(
                             quota_max_age_s=QUOTA_MAX_AGE_S,
                             disk_token_healthy=tok_ok,
                         )
+                        if (
+                            not eff_healthy_target
+                            and _h_reason == "target_quota_at_or_below_threshold"
+                            and primary_thresh > float(DRAIN_ZERO_THRESHOLD_PCT)
+                            and isinstance(q_accounts, list)
+                            and not _has_alternative_above_threshold(
+                                q_accounts,
+                                reg_block_p3.get("active_account"),
+                                adapter.primary_lane,
+                                primary_thresh,
+                                quarantined_p3,
+                            )
+                        ):
+                            eff_healthy_target, _h_reason = daemon_policy.has_healthy_target_account(
+                                reg_block_p3,
+                                quotas_snap_p3,
+                                provider_name=adapter.name,
+                                primary_lane=adapter.primary_lane,
+                                primary_switch_threshold=float(DRAIN_ZERO_THRESHOLD_PCT),
+                                quarantined_slots=quarantined_p3,
+                                quota_max_age_s=QUOTA_MAX_AGE_S,
+                                disk_token_healthy=tok_ok,
+                            )
                 except Exception:
                     eff_healthy_target = False
         stale_pane_pids = {

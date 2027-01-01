@@ -715,3 +715,262 @@ def test_cache_fast_path_triggers_live_probe_at_18_pct_weekly_with_floor_15(env,
     out = json.loads(la.cmd_auto_switch(env.adapter, as_json=True, no_bounce=True, max_quota_age=90))
     assert out["probe_used"] is True
     assert out["decision"] == "stay_healthy"
+
+
+# ---------------------------------------------------------------------------
+# E3: Notfall-Stufe (tier3) und Phase-3-Fallback bei wirklich leerem Konto (<= 2 %)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("act_w", "act_5h", "res_w", "res_5h", "expected_reason"),
+    [
+        (99, 0, 99, 16, "five_hour_exhausted"),
+        (99, 2, 99, 16, "five_hour_exhausted"),
+        (0, 84, 16, 99, "weekly_exhausted"),
+        (2, 84, 16, 99, "weekly_exhausted"),
+        (99, 0, 16, 99, "five_hour_exhausted"),
+        (0, 84, 99, 16, "weekly_exhausted"),
+    ],
+)
+def test_e3_hard_drained_active_switches_to_usable_reserve_below_buffered_threshold(
+    env, monkeypatch, tmp_path, act_w, act_5h, res_w, res_5h, expected_reason
+):
+    """E3: Ist das aktive Konto wirklich leer (<= 2 % auf einer Achse), wechselt tier3 auf Restguthaben (> 2 %)."""
+    _configure_catalog_and_settings(monkeypatch, tmp_path, gemini_floor=0, agy_reserve=15)
+    _setup_two_slots(env, active="acc1", switch_epoch=time.time() - 600)
+    set_usage(env, {
+        "a@example.test": tsv(act_5h, act_w, 100, 80, resetw=RESET_EARLIER),
+        "b@example.test": tsv(res_5h, res_w, 100, 99, resetw=RESET_LATER),
+    })
+
+    out = json.loads(la.cmd_auto_switch(env.adapter, as_json=True, no_bounce=True))
+    assert out["decision"] == "switched"
+    assert out["previous_account"] == "acc1"
+    assert out["target_slot"] == "acc2"
+    assert out["active_account"] == "acc2"
+    assert out["trigger_reason"] == expected_reason
+
+    # Anti-Ping-Pong auf dem nächsten Tick: acc2 liegt zwar <= 17 %, aber > 2 %, und acc1 ist <= 2 %.
+    _age_switch_epoch(env, 600.0)
+    stay = json.loads(la.cmd_auto_switch(env.adapter, as_json=True, no_bounce=True, force_probe=True))
+    assert stay["decision"] == "all_slots_exhausted"
+    assert stay["active_account"] == "acc2"
+    assert _read_registry_block(env)["active_account"] == "acc2"
+
+
+def test_e3_hard_drained_prefers_tier1_and_tier2_before_tier3_and_rejects_le_2_pct():
+    """E3: Reihenfolge tier1 (>= 22) > tier2 (> 17) > tier3 (> 2); Reserve <= 2 % bleibt all_slots_exhausted."""
+    floors = {"gemini": 15.0, "claude_gpt": 15.0}
+    dead = _acc_split("acc1", gemini_w=99, gemini_5h=0, claude_w=80, claude_5h=80, weekly_reset=RESET_EARLIER, is_active=True)
+    res_16 = _acc_split("acc2", gemini_w=99, gemini_5h=16, claude_w=99, claude_5h=99, weekly_reset=RESET_EARLIER)
+    res_18 = _acc_split("acc3", gemini_w=99, gemini_5h=18, claude_w=99, claude_5h=99, weekly_reset=RESET_LATER)
+    res_80 = _acc_split("acc4", gemini_w=99, gemini_5h=80, claude_w=99, claude_5h=99, weekly_reset=RESET_LATER)
+    res_2 = _acc_split("acc5", gemini_w=99, gemini_5h=2, claude_w=99, claude_5h=99, weekly_reset=RESET_LATER)
+
+    assert la._evaluate_auto_switch_decision([dead, res_16, res_18, res_80], "acc1", "gemini", dispatcher_floors=floors)["target_slot"] == "acc4"
+    assert la._evaluate_auto_switch_decision([dead, res_16, res_18], "acc1", "gemini", dispatcher_floors=floors)["target_slot"] == "acc3"
+    assert la._evaluate_auto_switch_decision([dead, res_16, res_2], "acc1", "gemini", dispatcher_floors=floors)["target_slot"] == "acc2"
+
+    # Auch tier3 akzeptiert keine Reserve <= 2 %.
+    none_usable = la._evaluate_auto_switch_decision([dead, res_2], "acc1", "gemini", dispatcher_floors=floors)
+    assert none_usable["action"] == "all_slots_exhausted"
+    assert none_usable["target_slot"] is None
+
+
+def test_e3_reserve_floor_active_does_not_use_tier3_to_swap_between_tight_accounts():
+    """E3: Ist aktiv noch > 2 % (nur reserve_floor, z. B. 15 % oder 17 %), darf tier3 nicht auf 16 % wechseln."""
+    floors = {"gemini": 15.0, "claude_gpt": 15.0}
+    acc_15 = _acc_split("acc1", gemini_w=99, gemini_5h=15, claude_w=80, claude_5h=80, weekly_reset=RESET_EARLIER, is_active=True)
+    acc_16 = _acc_split("acc2", gemini_w=99, gemini_5h=16, claude_w=99, claude_5h=99, weekly_reset=RESET_LATER)
+    res = la._evaluate_auto_switch_decision([acc_15, acc_16], "acc1", "gemini", dispatcher_floors=floors)
+    assert res["action"] == "all_slots_exhausted"
+    assert res["target_slot"] is None
+
+    # Nach Umschaltung auf acc2 (16 %) darf es auch nicht auf eine weitere knappe Reserve acc3 (14 %) wechseln.
+    acc_14 = _acc_split("acc3", gemini_w=99, gemini_5h=14, claude_w=99, claude_5h=99, weekly_reset=RESET_LATER)
+    acc_16_active = {**acc_16, "is_active": True}
+    res2 = la._evaluate_auto_switch_decision([acc_16_active, acc_14], "acc2", "gemini", dispatcher_floors=floors)
+    assert res2["action"] == "all_slots_exhausted"
+    assert res2["target_slot"] is None
+
+
+def test_e3_missing_or_auth_broken_active_switches_to_usable_reserve_below_17():
+    """E3: Fehlendes oder abgemeldetes aktives Konto darf über tier3 auf nutzbare Reserve (16 %) wechseln."""
+    floors = {"gemini": 15.0, "claude_gpt": 15.0}
+    res_16 = _acc_split("acc2", gemini_w=99, gemini_5h=16, claude_w=99, claude_5h=99, weekly_reset=RESET_LATER)
+
+    missing = la._evaluate_auto_switch_decision([res_16], "acc1", "gemini", dispatcher_floors=floors)
+    assert missing["action"] == "switch"
+    assert missing["target_slot"] == "acc2"
+    assert missing["trigger_reason"] == "active_slot_missing"
+
+    relogin = {
+        **_acc_split("acc1", gemini_w=99, gemini_5h=99, claude_w=99, claude_5h=99, weekly_reset=RESET_EARLIER, is_active=True),
+        "auth_state": la.AUTH_RELOGIN,
+    }
+    res_relogin = la._evaluate_auto_switch_decision([relogin, res_16], "acc1", "gemini", dispatcher_floors=floors)
+    assert res_relogin["action"] == "switch"
+    assert res_relogin["target_slot"] == "acc2"
+    assert res_relogin["trigger_reason"] == "auth_relogin_required"
+
+
+def test_e3_phase3_accepts_usable_16_pct_target_when_no_slot_above_17_exists(env, monkeypatch, tmp_path):
+    """E3 (Phase 3): Nach Notfallwechsel auf 99 % / 16 % (kein Slot > 17 %) prüft Phase 3 gegen 2.0 statt zu blocken."""
+    _configure_catalog_and_settings(monkeypatch, tmp_path, gemini_floor=0, agy_reserve=15)
+    block = _setup_two_slots(env, active="acc2", switch_epoch=time.time() - 600)
+    _write_quotas(
+        env,
+        active="acc2",
+        switch_epoch=block["switch_epoch"],
+        updated_epoch=time.time(),
+        accounts=[
+            _acc_split("acc1", gemini_w=99, gemini_5h=0, claude_w=80, claude_5h=80, weekly_reset=RESET_EARLIER),
+            _acc_split("acc2", gemini_w=99, gemini_5h=16, claude_w=99, claude_5h=99, weekly_reset=RESET_LATER, is_active=True),
+        ],
+    )
+    monkeypatch.setattr(
+        la,
+        "find_stale_panes",
+        lambda *_a, **_kw: [{"pane_id": "w1:p1", "pid": 4242, "start_epoch": time.time() - 700}],
+    )
+    monkeypatch.setattr(la, "disk_token_blockers", lambda *_a, **_kw: [])
+
+    class _FakeHerdr:
+        def pane_list(self):
+            return []
+
+        def screen_text(self, pane_id):
+            return ""
+
+    policy = la._load_daemon_policy()
+    assert policy is not None
+    calls: list[tuple[float, bool, str]] = []
+    real_fn = policy.has_healthy_target_account
+
+    def _spy(*args, **kwargs):
+        ok, reason = real_fn(*args, **kwargs)
+        calls.append((float(kwargs["primary_switch_threshold"]), ok, reason))
+        return ok, reason
+
+    monkeypatch.setattr(policy, "has_healthy_target_account", _spy)
+    la._run_autoswitch_phase3_bounces(
+        env.adapter,
+        current_switch_epoch=block["switch_epoch"],
+        dry_run=False,
+        no_bounce=False,
+        max_bounces=1,
+        quiet_recheck=0.0,
+        herdr=_FakeHerdr(),
+    )
+    assert calls == [
+        (17.0, False, "target_quota_at_or_below_threshold"),
+        (2.0, True, "healthy"),
+    ]
+
+
+def test_e3_phase3_does_not_fallback_when_another_slot_is_above_17(env, monkeypatch, tmp_path):
+    """E3 (Phase 3): Existiert ein anderes gesundes Konto (> 17 %), bleibt Phase 3 auf 17.0 (kein Bounce auf 16 %)."""
+    _configure_catalog_and_settings(monkeypatch, tmp_path, gemini_floor=0, agy_reserve=15)
+    block = _setup_two_slots(env, active="acc2", switch_epoch=time.time() - 600)
+    _write_quotas(
+        env,
+        active="acc2",
+        switch_epoch=block["switch_epoch"],
+        updated_epoch=time.time(),
+        accounts=[
+            _acc_split("acc1", gemini_w=99, gemini_5h=80, claude_w=80, claude_5h=80, weekly_reset=RESET_EARLIER),
+            _acc_split("acc2", gemini_w=99, gemini_5h=16, claude_w=99, claude_5h=99, weekly_reset=RESET_LATER, is_active=True),
+        ],
+    )
+    monkeypatch.setattr(
+        la,
+        "find_stale_panes",
+        lambda *_a, **_kw: [{"pane_id": "w1:p1", "pid": 4242, "start_epoch": time.time() - 700}],
+    )
+    monkeypatch.setattr(la, "disk_token_blockers", lambda *_a, **_kw: [])
+
+    class _FakeHerdr:
+        def pane_list(self):
+            return []
+
+        def screen_text(self, pane_id):
+            return ""
+
+    policy = la._load_daemon_policy()
+    assert policy is not None
+    calls: list[tuple[float, bool, str]] = []
+    real_fn = policy.has_healthy_target_account
+
+    def _spy(*args, **kwargs):
+        ok, reason = real_fn(*args, **kwargs)
+        calls.append((float(kwargs["primary_switch_threshold"]), ok, reason))
+        return ok, reason
+
+    monkeypatch.setattr(policy, "has_healthy_target_account", _spy)
+    la._run_autoswitch_phase3_bounces(
+        env.adapter,
+        current_switch_epoch=block["switch_epoch"],
+        dry_run=False,
+        no_bounce=False,
+        max_bounces=1,
+        quiet_recheck=0.0,
+        herdr=_FakeHerdr(),
+    )
+    assert calls == [
+        (17.0, False, "target_quota_at_or_below_threshold"),
+    ]
+
+
+def test_e3_phase3_does_not_accept_target_at_or_below_2_pct(env, monkeypatch, tmp_path):
+    """E3 (Phase 3): Zielkonto mit <= 2 % bleibt auch nach Notfall-Fallback ungesund."""
+    _configure_catalog_and_settings(monkeypatch, tmp_path, gemini_floor=0, agy_reserve=15)
+    block = _setup_two_slots(env, active="acc2", switch_epoch=time.time() - 600)
+    _write_quotas(
+        env,
+        active="acc2",
+        switch_epoch=block["switch_epoch"],
+        updated_epoch=time.time(),
+        accounts=[
+            _acc_split("acc1", gemini_w=99, gemini_5h=0, claude_w=80, claude_5h=80, weekly_reset=RESET_EARLIER),
+            _acc_split("acc2", gemini_w=99, gemini_5h=2, claude_w=99, claude_5h=99, weekly_reset=RESET_LATER, is_active=True),
+        ],
+    )
+    monkeypatch.setattr(
+        la,
+        "find_stale_panes",
+        lambda *_a, **_kw: [{"pane_id": "w1:p1", "pid": 4242, "start_epoch": time.time() - 700}],
+    )
+    monkeypatch.setattr(la, "disk_token_blockers", lambda *_a, **_kw: [])
+
+    class _FakeHerdr:
+        def pane_list(self):
+            return []
+
+        def screen_text(self, pane_id):
+            return ""
+
+    policy = la._load_daemon_policy()
+    assert policy is not None
+    calls: list[tuple[float, bool, str]] = []
+    real_fn = policy.has_healthy_target_account
+
+    def _spy(*args, **kwargs):
+        ok, reason = real_fn(*args, **kwargs)
+        calls.append((float(kwargs["primary_switch_threshold"]), ok, reason))
+        return ok, reason
+
+    monkeypatch.setattr(policy, "has_healthy_target_account", _spy)
+    la._run_autoswitch_phase3_bounces(
+        env.adapter,
+        current_switch_epoch=block["switch_epoch"],
+        dry_run=False,
+        no_bounce=False,
+        max_bounces=1,
+        quiet_recheck=0.0,
+        herdr=_FakeHerdr(),
+    )
+    assert calls == [
+        (17.0, False, "target_quota_at_or_below_threshold"),
+        (2.0, False, "target_quota_at_or_below_threshold"),
+    ]
